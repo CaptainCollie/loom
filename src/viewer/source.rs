@@ -12,11 +12,37 @@ use unicode_segmentation::GraphemeCursor;
 use unicode_width::UnicodeWidthStr;
 
 use super::worker::Progress;
+use super::{ContentVersion, Snapshot, input::Stream};
 
 const BLOCK: usize = 64 * 1024;
 const CHECKPOINT_INTERVAL: u64 = 4 * 1024 * 1024;
 // The old screen and its replacement together stay below the 8 MiB text budget.
 const PAGE_BUDGET: usize = 4 * 1024 * 1024;
+
+/// A metadata marker for detecting file changes, not a content identity guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    pub length: u64,
+    pub modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl FileVersion {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hit {
@@ -53,6 +79,7 @@ pub(crate) struct DisplayRange {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
+    pub version: ContentVersion,
     pub view: View,
     pub rows: Arc<[Row]>,
     pub total: Option<u64>,
@@ -80,9 +107,9 @@ struct Token {
 
 pub(super) struct Source {
     path: PathBuf,
-    reader: BufReader<File>,
+    reader: BufReader<Stream>,
+    version: ContentVersion,
     length: u64,
-    modified: Option<SystemTime>,
     index: Vec<Checkpoint>,
     total: Option<u64>,
 }
@@ -103,14 +130,16 @@ impl Source {
         let file =
             File::open(path).with_context(|| format!("Failed to open '{}'", path.display()))?;
         let opened = file.metadata()?;
-        if !opened.is_file() || !same_metadata(&metadata, &opened) {
+        if !opened.is_file()
+            || FileVersion::from_metadata(&metadata) != FileVersion::from_metadata(&opened)
+        {
             bail!("File changed while opening; close and reopen it");
         }
         Ok(Self {
             path: path.to_owned(),
-            reader: BufReader::with_capacity(BLOCK, file),
+            reader: BufReader::with_capacity(BLOCK, Stream::File(file)),
+            version: ContentVersion::File(FileVersion::from_metadata(&opened)),
             length: opened.len(),
-            modified: opened.modified().ok(),
             index: vec![Checkpoint {
                 offset: 0,
                 line: 1,
@@ -122,18 +151,36 @@ impl Source {
     }
 
     pub(super) fn unchanged(&self) -> Result<()> {
-        for metadata in [
-            self.reader.get_ref().metadata()?,
-            fs::symlink_metadata(&self.path)?,
-        ] {
+        let Some(file) = self.reader.get_ref().file() else {
+            return Ok(());
+        };
+        for metadata in [file.metadata()?, fs::symlink_metadata(&self.path)?] {
             if !metadata.is_file()
-                || metadata.len() != self.length
-                || metadata.modified().ok() != self.modified
+                || ContentVersion::File(FileVersion::from_metadata(&metadata)) != self.version
             {
                 bail!("File changed; close and reopen it");
             }
         }
         Ok(())
+    }
+
+    pub fn snapshot(path: &Path, snapshot: Snapshot) -> Self {
+        Self {
+            path: path.to_owned(),
+            version: ContentVersion::Snapshot(snapshot.identity),
+            length: snapshot.text.len() as u64,
+            reader: BufReader::with_capacity(
+                BLOCK,
+                Stream::Snapshot(std::io::Cursor::new(snapshot)),
+            ),
+            index: vec![Checkpoint {
+                offset: 0,
+                line: 1,
+                line_start: 0,
+                column: 0,
+            }],
+            total: None,
+        }
     }
 
     fn checkpoint(&self, line: u64, column: u64) -> Checkpoint {
@@ -353,6 +400,7 @@ impl Source {
             }
         }
         Ok(Page {
+            version: self.version,
             view,
             rows: rows.into(),
             total: self.total,
@@ -455,10 +503,6 @@ impl Source {
     }
 }
 
-fn same_metadata(a: &Metadata, b: &Metadata) -> bool {
-    a.len() == b.len() && a.modified().ok() == b.modified().ok()
-}
-
 fn cell_width(text: &str, column: u64) -> u64 {
     if text == "\t" {
         4 - column % 4
@@ -472,7 +516,7 @@ fn cell_width(text: &str, column: u64) -> u64 {
 }
 
 fn read_grapheme(
-    reader: &mut BufReader<File>,
+    reader: &mut BufReader<Stream>,
     position: &mut u64,
     length: u64,
     lookahead: &mut Option<(u64, char)>,
@@ -510,7 +554,7 @@ fn read_grapheme(
     Ok(offset..*position)
 }
 
-fn read_char(reader: &mut BufReader<File>, position: &mut u64) -> Result<char> {
+fn read_char(reader: &mut BufReader<Stream>, position: &mut u64) -> Result<char> {
     let mut bytes = [0; 4];
     bytes[0] = read_byte(reader)?;
     let count = match bytes[0] {
@@ -528,7 +572,7 @@ fn read_char(reader: &mut BufReader<File>, position: &mut u64) -> Result<char> {
     text.chars().next().context("Missing UTF-8 character")
 }
 
-fn read_byte(reader: &mut BufReader<File>) -> io::Result<u8> {
+fn read_byte(reader: &mut BufReader<Stream>) -> io::Result<u8> {
     let byte = reader
         .fill_buf()?
         .first()

@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command, crate_description, crate_version};
 
 mod files;
+mod git;
 mod parser;
 mod syntax;
 mod theme_archive;
@@ -22,19 +23,25 @@ fn create_structure<P: AsRef<Path>>(base_dir: P, pattern: &str, dry_run: bool) -
     Ok(())
 }
 
-fn run(matches: &ArgMatches) -> Result<()> {
+async fn run(matches: &ArgMatches) -> Result<()> {
     let dry_run = matches.get_flag("dry-run");
     if let Some(pattern) = matches.get_one::<String>("pattern") {
         create_structure(".", pattern, dry_run)?;
     } else {
         let mut app = tui::App::new(std::env::current_dir()?)?;
-        ratatui::run(|terminal| app.run(terminal))?;
+        let mut terminal = ratatui::init();
+        let result = app.run(&mut terminal).await;
+        ratatui::restore();
+        let shutdown = app.shutdown_background().await;
+        result?;
+        shutdown?;
     }
 
     Ok(())
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let matches = Command::new("loom")
         .version(crate_version!())
         .about(crate_description!())
@@ -51,7 +58,7 @@ fn main() {
         )
         .get_matches();
 
-    if let Err(e) = run(&matches) {
+    if let Err(e) = run(&matches).await {
         eprintln!("Error: {:#}", e);
         process::exit(1);
     }

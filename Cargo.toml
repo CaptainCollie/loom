@@ -9,6 +9,7 @@ readme = "README.md"
 license = "Apache-2.0"
 categories = ["command-line-utilities"]
 
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = [
@@ -20,18 +21,30 @@ clap = { version = "4.6.9", features = [
     "usage",
     "cargo",
 ] }
-crossterm = "0.29.0"
-ratatui = { version = "0.30.2", features = ["crossterm"] }
-unicode-width = "0.2.3"
-unicode-segmentation = "1.13.3"
+crossterm = { version = "0.29.0", features = ["event-stream"] }
 devicons = "0.6.13"
 dirs = "7.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+futures-util = "0.3"
+gix = "0.91.0"
 json5 = { version = "1.3.8", default-features = false }
-usvg = { version = "0.50.0", default-features = false }
+ratatui = { version = "0.30.2", features = ["crossterm"] }
 roxmltree = "0.21.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 simplecss = "0.2.2"
-syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "default-themes", "plist-load"] }
-two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
+syntect = { version = "5.3.0", default-features = false, features = [
+    "parsing",
+    "regex-fancy",
+    "default-themes",
+    "plist-load",
+] }
+tokio = { version = "1.54.1", features = ["full"] }
+two-face = { version = "0.5.2", default-features = false, features = [
+    "syntect-fancy",
+] }
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.3"
+usvg = { version = "0.50.0", default-features = false }
+zip = { version = "9.8.2", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+] }

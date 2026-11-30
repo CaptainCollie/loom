@@ -64,7 +64,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub fn start(path: PathBuf) -> std::io::Result<Self> {
+    pub fn start(path: PathBuf, snapshot: Option<super::Snapshot>) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
         let (outgoing, results) = mpsc::sync_channel(1);
         let progress = Arc::new(Progress {
@@ -77,7 +77,10 @@ impl Client {
         thread::Builder::new()
             .name("loom-file-reader".into())
             .spawn(move || {
-                let mut source = Source::open(&path);
+                let mut source = match snapshot {
+                    Some(snapshot) => Ok(Source::snapshot(&path, snapshot)),
+                    None => Source::open(&path),
+                };
                 let mut cached: Option<Arc<Page>> = None;
                 while let Ok(request) = incoming.recv() {
                     if state.closed.load(Ordering::Relaxed) {

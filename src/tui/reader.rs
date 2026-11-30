@@ -8,8 +8,16 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{App, Mode, input::TextInput};
-use crate::viewer::Viewer;
+mod comparison;
+mod overview;
+
+use super::{App, Mode, file_diff::DiffState, input::TextInput};
+use crate::{
+    git::diff::{
+        ComparisonMode, DiffSkipReason, FileDiff, LineChangeKind, LineMarks, ReaderTarget,
+    },
+    viewer::{Snapshot, View, Viewer},
+};
 
 #[derive(Debug)]
 pub(super) enum Prompt {
@@ -19,13 +27,196 @@ pub(super) enum Prompt {
 
 #[derive(Debug)]
 pub(super) struct Reader {
+    pub(super) target: ReaderTarget,
+    pub(super) open_deletion: bool,
+    pub(super) comparison_mode: ComparisonMode,
+    working_position: Option<ReaderPosition>,
+    staged_position: Option<ReaderPosition>,
+    pub(super) pending_staged: Option<ReaderPosition>,
+    pub(super) session: u64,
+    pub(super) diff: DiffState,
+    pub(super) diff_watch: super::file_diff::DiffWatch,
     pub(super) viewer: Viewer,
     pub(super) prompt: Option<Prompt>,
     desired: (usize, usize),
     pub(super) syntax_picker: Option<super::syntax_picker::Picker>,
+    pub(super) comparison: Option<comparison::Popup>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReaderPosition {
+    pub(super) view: View,
+    pub(super) query: String,
+}
+
+impl ReaderPosition {
+    pub(super) fn capture(viewer: &Viewer) -> Self {
+        Self {
+            view: viewer.view(),
+            query: viewer.query.clone(),
+        }
+    }
+}
+
+impl Reader {
+    pub(super) fn clear_snapshot_content(&mut self) {
+        if self.pending_staged.is_none() {
+            self.pending_staged = Some(ReaderPosition::capture(&self.viewer));
+        }
+        let identity = match self.viewer.page.as_ref().map(|page| page.version) {
+            Some(crate::viewer::ContentVersion::Snapshot(identity)) => identity,
+            _ => 0,
+        };
+        match Viewer::open_snapshot(
+            self.viewer.path.clone(),
+            Snapshot {
+                text: "".into(),
+                identity,
+            },
+        ) {
+            Ok(mut viewer) => {
+                viewer.syntax_theme = self.viewer.syntax_theme.clone();
+                if let Some(position) = &self.pending_staged {
+                    let mut view = position.view.clone();
+                    view.selected = 1;
+                    view.top = 1;
+                    viewer.restore(view, position.query.clone());
+                }
+                self.viewer.cancel();
+                self.viewer = viewer;
+            }
+            Err(error) => self.viewer.invalidate(error.to_string()),
+        }
+    }
+    fn open_comparison(&mut self) {
+        let Some(diff) = self.current_diff() else {
+            return;
+        };
+        let Some(hunk) = diff.hunk_at(self.viewer.view().selected) else {
+            self.diff_watch.message = Some("No Git change at this line".into());
+            return;
+        };
+        self.comparison = Some(comparison::Popup::new(hunk));
+    }
+
+    fn jump_change(&mut self, backwards: bool) {
+        let mut view = self.viewer.view();
+        let Some(diff) = self.current_diff() else {
+            let message = match &self.diff {
+                DiffState::Waiting | DiffState::Loading(_) => return,
+                DiffState::Skipped(DiffSkipReason::NoRepository) => {
+                    "File is outside a Git repository"
+                }
+                DiffState::Skipped(DiffSkipReason::Ignored) => "File is ignored by Git",
+                state => state.message().unwrap_or("Git diff is not ready"),
+            };
+            self.diff_watch.message = Some(message.into());
+            return;
+        };
+        let Some(line) = diff.next_change(view.selected, backwards) else {
+            self.diff_watch.message = Some("No Git changes".into());
+            return;
+        };
+        view.selected = line;
+        view.top = line.saturating_sub(view.height as u64 / 2).max(1);
+        view.hit = None;
+        self.viewer.load(view);
+    }
+
+    fn current_diff(&self) -> Option<&FileDiff> {
+        let DiffState::Ready(diff) = &self.diff else {
+            return None;
+        };
+        let page = self.viewer.page.as_ref()?;
+        (!self.viewer.invalidated
+            && diff.request_id == self.diff_watch.generation
+            && diff.path == self.viewer.path
+            && diff.version == page.version)
+            .then_some(diff.as_ref())
+    }
 }
 
 impl App {
+    pub(super) fn toggle_reader_comparison(&mut self) {
+        let Mode::Read(reader) = &mut self.mode else {
+            return;
+        };
+        if reader.comparison_mode == ComparisonMode::WorkingTree
+            && matches!(
+                reader.diff,
+                DiffState::Skipped(DiffSkipReason::NoRepository)
+            )
+        {
+            reader.diff_watch.message = Some("File is outside a Git repository".into());
+            return;
+        }
+        let current = reader
+            .pending_staged
+            .clone()
+            .filter(|_| reader.comparison_mode == ComparisonMode::Staged)
+            .unwrap_or_else(|| ReaderPosition::capture(&reader.viewer));
+        let staged = reader.comparison_mode == ComparisonMode::WorkingTree;
+        let target = if staged {
+            reader.staged_position.clone()
+        } else {
+            reader.working_position.clone()
+        }
+        .unwrap_or_else(|| ReaderPosition {
+            view: current.view.clone(),
+            query: String::new(),
+        });
+        let opened = if staged || reader.target == ReaderTarget::Deleted {
+            Viewer::open_snapshot(
+                reader.viewer.path.clone(),
+                Snapshot {
+                    text: "".into(),
+                    identity: 0,
+                },
+            )
+        } else {
+            Viewer::open(reader.viewer.path.clone())
+        };
+        let mut viewer = match opened {
+            Ok(viewer) => viewer,
+            Err(error) => {
+                reader.diff_watch.message = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(session) = self.reader_session.checked_add(1) else {
+            reader.diff_watch.message = Some("Reader session counter exhausted".into());
+            return;
+        };
+        if staged {
+            reader.working_position = Some(current);
+            reader.pending_staged = Some(target.clone());
+        } else {
+            reader.staged_position = Some(current);
+            reader.pending_staged = None;
+        }
+        viewer.syntax_theme = reader.viewer.syntax_theme.clone();
+        let mut view = target.view;
+        if staged || reader.target == ReaderTarget::Deleted {
+            view.selected = 1;
+            view.top = 1;
+        }
+        viewer.restore(view, target.query);
+        reader.viewer.cancel();
+        reader.viewer = viewer;
+        reader.session = session;
+        self.reader_session = session;
+        reader.comparison_mode = if staged {
+            ComparisonMode::Staged
+        } else {
+            ComparisonMode::WorkingTree
+        };
+        reader.diff = DiffState::Waiting;
+        reader.diff_watch = super::file_diff::DiffWatch::default();
+        self.diff_jobs.cancel();
+        self.diff_probes.cancel();
+        self.file_refresh.cancel();
+    }
+
     pub(super) fn open_reader(&mut self) {
         let Some(entry) = self.selected_entry() else {
             return;
@@ -39,17 +230,49 @@ impl App {
             return;
         }
         let path = entry.path.clone();
+        let target = if entry.origin.is_virtual() {
+            ReaderTarget::Deleted
+        } else {
+            ReaderTarget::File
+        };
+        let comparison_mode = entry.origin.comparison_mode();
         self.ensure_syntax_catalog();
-        match Viewer::open(path) {
+        let opened = if target == ReaderTarget::Deleted {
+            Viewer::open_snapshot(
+                path,
+                Snapshot {
+                    text: "".into(),
+                    identity: 0,
+                },
+            )
+        } else {
+            Viewer::open(path)
+        };
+        match opened {
             Ok(mut viewer) => {
+                let Some(session) = self.reader_session.checked_add(1) else {
+                    self.error = Some("Reader session counter exhausted".into());
+                    return;
+                };
+                self.reader_session = session;
                 if let Some(catalog) = &self.syntax_catalog {
                     viewer.set_syntax_theme(catalog.theme.clone());
                 }
                 self.mode = Mode::Read(Box::new(Reader {
+                    target,
+                    open_deletion: target == ReaderTarget::Deleted,
+                    comparison_mode,
+                    working_position: None,
+                    staged_position: None,
+                    pending_staged: None,
+                    session,
+                    diff: DiffState::Waiting,
+                    diff_watch: super::file_diff::DiffWatch::default(),
                     viewer,
                     prompt: None,
                     desired: (0, 0),
                     syntax_picker: None,
+                    comparison: None,
                 }))
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -61,11 +284,15 @@ impl App {
         let Mode::Read(reader) = &mut self.mode else {
             return;
         };
-        if reader.viewer.poll() {
-            self.error = reader.viewer.message.clone();
-            self.mode = Mode::Navigation;
-            self.refresh_tree();
-            return;
+        reader.viewer.poll();
+        if reader.open_deletion
+            && let Some(diff) = reader.current_diff()
+        {
+            let has_changes = !diff.hunks.is_empty();
+            reader.open_deletion = false;
+            if has_changes {
+                reader.comparison = Some(comparison::Popup::new(0));
+            }
         }
         // The first request waits until draw has measured the actual viewport.
         if !reader.viewer.busy
@@ -78,6 +305,9 @@ impl App {
     }
 
     pub(super) fn handle_read_key(&mut self, key: KeyEvent) {
+        if let Mode::Read(reader) = &mut self.mode {
+            reader.diff_watch.message = None;
+        }
         if matches!(&self.mode,Mode::Read(reader) if reader.syntax_picker.is_some()) {
             self.handle_syntax_key(key);
             return;
@@ -85,6 +315,18 @@ impl App {
         let Mode::Read(reader) = &mut self.mode else {
             return;
         };
+        if let Some(popup) = &reader.comparison {
+            let hunk = popup.hunk;
+            if key.code == KeyCode::Esc {
+                reader.comparison = None;
+            } else if let Some(diff) = reader.current_diff() {
+                let rows = comparison::row_count(diff, hunk);
+                if let Some(popup) = &mut reader.comparison {
+                    popup.handle_key(key.code, rows);
+                }
+            }
+            return;
+        }
         if let Some(prompt) = &mut reader.prompt {
             if key.code == KeyCode::Esc {
                 reader.prompt = None;
@@ -132,11 +374,21 @@ impl App {
         if key.code == KeyCode::Esc {
             if reader.viewer.busy {
                 reader.viewer.cancel();
+            } else if !reader.viewer.query.is_empty() {
+                reader.viewer.query.clear();
+                if let Some(position) = &mut reader.pending_staged {
+                    position.query.clear();
+                    position.view.hit = None;
+                }
+                let mut view = reader.viewer.view();
+                view.hit = None;
+                reader.viewer.load(view);
             } else {
                 if let Some(catalog) = &self.syntax_catalog {
                     catalog.cancel();
                 }
                 self.mode = Mode::Navigation;
+                self.require_git_refresh();
                 self.refresh_tree();
             }
             return;
@@ -145,11 +397,24 @@ impl App {
             self.begin_syntax_selection();
             return;
         }
+        if key.code == KeyCode::Tab {
+            self.toggle_reader_comparison();
+            return;
+        }
         if reader.viewer.busy || reader.viewer.invalidated {
+            return;
+        }
+        if reader.comparison_mode == ComparisonMode::Staged
+            && (reader.pending_staged.is_some() || matches!(reader.diff, DiffState::Loading(_)))
+        {
             return;
         }
         let mut view = reader.viewer.view();
         match key.code {
+            KeyCode::Char('v') => {
+                reader.open_comparison();
+                return;
+            }
             KeyCode::Char('g') => {
                 reader.prompt = Some(Prompt::Goto(TextInput::default()));
                 return;
@@ -163,11 +428,19 @@ impl App {
                 return;
             }
             KeyCode::Char('n') => {
-                reader.viewer.search(false, false);
+                if reader.viewer.query.is_empty() {
+                    reader.jump_change(false);
+                } else {
+                    reader.viewer.search(false, false);
+                }
                 return;
             }
             KeyCode::Char('N') => {
-                reader.viewer.search(true, false);
+                if reader.viewer.query.is_empty() {
+                    reader.jump_change(true);
+                } else {
+                    reader.viewer.search(true, false);
+                }
                 return;
             }
             KeyCode::Home => {
@@ -202,7 +475,7 @@ impl App {
             .as_ref()
             .and_then(|page| page.total)
             .map_or("?".to_owned(), |total| total.to_string());
-        let status = if reader.viewer.busy {
+        let mut status = if reader.viewer.busy {
             reader.viewer.progress()
         } else {
             reader
@@ -212,8 +485,21 @@ impl App {
                 .or_else(|| reader.viewer.syntax_message.clone())
                 .unwrap_or_else(|| format!("Line {} / {total}", view.selected))
         };
+        if let Some(message) = reader
+            .diff_watch
+            .message
+            .as_deref()
+            .or_else(|| reader.diff.message())
+        {
+            status.push_str(" · ");
+            status.push_str(message);
+        }
         let block = Block::bordered()
-            .title(reader.viewer.path.display().to_string())
+            .title(format!(
+                "{} · {}",
+                reader.comparison_mode.label(),
+                reader.viewer.path.display()
+            ))
             .title_bottom(status);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -237,13 +523,32 @@ impl App {
             .saturating_sub(1)
             .max(1);
         let number_width = u16::try_from(last_number.to_string().len() + 1).unwrap_or(u16::MAX);
-        let [numbers_area, body_area] =
-            Layout::horizontal([Constraint::Length(number_width), Constraint::Min(0)])
-                .areas(text_area);
+        // Reserve the gutter before diff arrives, keeping the text viewport stable.
+        let overview_width = if text_area.width >= number_width.saturating_add(6) {
+            2
+        } else {
+            0
+        };
+        let gutter_width = if text_area.width >= number_width.saturating_add(4) {
+            3
+        } else {
+            0
+        };
+        let [git_area, numbers_area, body_area, overview_area] = Layout::horizontal([
+            Constraint::Length(gutter_width),
+            Constraint::Length(number_width),
+            Constraint::Min(0),
+            Constraint::Length(overview_width),
+        ])
+        .areas(text_area);
         reader.desired = (
             usize::from(text_area.height).max(1),
             usize::from(body_area.width).max(1),
         );
+        let diff = reader.current_diff();
+        let total = diff
+            .map(|diff| diff.after.line_count().max(1) as u64)
+            .or_else(|| reader.viewer.page.as_ref().and_then(|page| page.total));
         if let Some(page) = &reader.viewer.page {
             for (index, row) in page
                 .rows
@@ -267,6 +572,15 @@ impl App {
                     Block::default().style(style),
                     Rect::new(text_area.x, y, text_area.width, 1),
                 );
+                if git_area.width > 0
+                    && let Some(diff) = diff
+                {
+                    frame.render_widget(
+                        Paragraph::new(diff_gutter(diff.line_marks(row.number), style))
+                            .style(style),
+                        Rect::new(git_area.x, y, git_area.width, 1),
+                    );
+                }
                 frame.render_widget(
                     Paragraph::new(row.number.to_string())
                         .right_aligned()
@@ -314,6 +628,7 @@ impl App {
         } else {
             frame.render_widget(Paragraph::new("Loading file..."), body_area);
         }
+        overview::draw(frame, overview_area, &view, total, diff, base_style);
         if let Some(prompt) = &reader.prompt {
             let (label, input) = match prompt {
                 Prompt::Goto(input) => ("Line: ", input),
@@ -337,7 +652,34 @@ impl App {
                 frame.set_cursor_position((prompt_area.x + x as u16, prompt_area.y));
             }
         }
+        if let Some(popup) = &reader.comparison {
+            if let Some(diff) = reader.current_diff() {
+                let (height, top) =
+                    comparison::draw(frame, area, popup, diff, base_style, reader.comparison_mode);
+                if let Some(popup) = &mut reader.comparison {
+                    popup.height = height;
+                    popup.top = top;
+                }
+            } else {
+                reader.comparison = None;
+            }
+        }
     }
+}
+
+fn diff_gutter(marks: LineMarks, style: Style) -> Line<'static> {
+    let change = match marks.change {
+        Some(LineChangeKind::Added) => Span::styled("+", style.fg(Color::Green)),
+        Some(LineChangeKind::Modified) => Span::styled("~", style.fg(Color::Yellow)),
+        None => Span::raw(" "),
+    };
+    let deletion = match (marks.deleted_before, marks.deleted_after) {
+        (true, true) => Span::styled("↕", style.fg(Color::Red)),
+        (true, false) => Span::styled("▴", style.fg(Color::Red)),
+        (false, true) => Span::styled("▾", style.fg(Color::Red)),
+        (false, false) => Span::raw(" "),
+    };
+    Line::from(vec![change, deletion, Span::raw(" ")])
 }
 
 fn styled_line<'a>(

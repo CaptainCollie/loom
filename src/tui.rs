@@ -1,3 +1,5 @@
+mod file_diff;
+mod file_refresh;
 mod folder_icons;
 mod icons;
 mod input;
@@ -10,18 +12,19 @@ mod theme_store;
 mod tree;
 mod ui;
 mod vsix;
-use std::{
-    collections::HashSet,
-    io,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, io, path::PathBuf, time::Duration};
 
-use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyModifiers};
+use futures_util::StreamExt;
 use ratatui::{DefaultTerminal, layout::Rect, widgets::ListState};
+use tokio::{
+    select,
+    time::{MissedTickBehavior, interval},
+};
 
 use crate::create_structure;
 use crate::files::{create_directory, create_file, delete_entry};
+use crate::git::{GitScan, GitSnapshot};
 use input::TextInput;
 use theme::IconTheme;
 use theme_store::{ThemeId, ThemeStartup, ThemeStore};
@@ -41,6 +44,14 @@ pub(crate) struct App {
     icon_theme: IconTheme,
     selected_theme: Option<ThemeId>,
     syntax_catalog: Option<syntax_picker::Catalog>,
+    git_scan: Option<GitScan>,
+    git_snapshot: Option<GitSnapshot>,
+    git_error: Option<String>,
+    git_refresh_pending: bool,
+    diff_jobs: file_diff::DiffJobs,
+    diff_probes: file_diff::ProbeJobs,
+    file_refresh: file_refresh::FileRefresh,
+    reader_session: u64,
 }
 
 #[derive(Debug)]
@@ -69,6 +80,9 @@ enum CreateKind {
 }
 
 impl App {
+    const TREE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
     pub(crate) fn new(base_dir: PathBuf) -> anyhow::Result<Self> {
         Ok(Self::with_themes(base_dir, ThemeStore::open()?)?)
     }
@@ -87,42 +101,144 @@ impl App {
             icon_theme: themes.theme,
             selected_theme: themes.selected,
             syntax_catalog: None,
+            git_scan: None,
+            git_snapshot: None,
+            git_error: None,
+            git_refresh_pending: false,
+            diff_jobs: file_diff::DiffJobs::default(),
+            diff_probes: file_diff::ProbeJobs::default(),
+            file_refresh: file_refresh::FileRefresh::default(),
+            reader_session: 0,
         };
         app.rebuild_visible()?;
         Ok(app)
     }
 
-    pub(crate) fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        let refresh_interval = Duration::from_secs(1);
-        let mut last_refresh = Instant::now();
+    pub(crate) async fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let mut tree_interval = interval(Self::TREE_REFRESH_INTERVAL);
+        tree_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut bg_interval = interval(Self::BACKGROUND_POLL_INTERVAL);
+        bg_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut events = EventStream::new();
+        self.request_git_refresh();
+
+        terminal.draw(|frame| self.draw(frame))?;
         while !self.exit {
-            terminal.draw(|frame| self.draw(frame))?;
-            self.poll_reader();
-            self.poll_themes();
-            self.handle_events()?;
+            select! {
+                event = events.next() => {
+                    match event {
+                        Some(Ok(event)) => {
+                            if let Some(key) = event.as_key_press_event() {
+                                let (width, height) =
+                                    crossterm::terminal::size()?;
 
-            if self.exit {
-                break;
-            }
+                                self.handle_key_event(
+                                    key,
+                                    Rect::new(0, 0, width, height),
+                                );
+                            }
+                        }
+                        Some(Err(error)) => return Err(error),
+                        None => self.exit(),
+                    }
+                }
+                _ = bg_interval.tick() => {
+                    self.poll_reader();
+                    self.poll_themes();
+                }
+                _ = tree_interval.tick() => {
+                    self.request_file_refresh();
+                    self.request_reader_probe();
+                    if !matches!(self.mode, Mode::Read(_)) {
+                        self.refresh_tree();
+                        self.request_git_refresh();
+                    }
+                }
+                result = async {
+                    match &mut self.git_scan {
+                        Some(scan) => (&mut scan.task).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.git_scan = None;
+                    if std::mem::take(&mut self.git_refresh_pending) {
+                        // A local action invalidated this scan; keep the last applied snapshot.
+                        self.request_git_refresh();
+                    } else {
+                        match result {
+                            Ok(Ok(snapshot)) => {
+                                self.git_snapshot = snapshot;
+                                self.git_error = None;
+                            }
+                            Ok(Err(error)) => {
+                                self.git_snapshot = None;
+                                self.git_error = Some(format!("Git scan failed: {error:#}"));
+                            }
+                            Err(error) => {
+                                self.git_snapshot = None;
+                                self.git_error = Some(format!("Git task failed: {error}"));
+                            }
+                        }
+                        self.refresh_tree();
+                    }
+                }
+                completion = self.diff_jobs.next() => {
+                    self.apply_reader_diff(completion);
+                }
+                completion = self.diff_probes.next() => {
+                    self.apply_reader_probe(completion);
+                }
+                completion = self.file_refresh.next() => {
+                    self.apply_file_refresh(completion);
+                }
+            };
 
-            if last_refresh.elapsed() >= refresh_interval && !matches!(self.mode, Mode::Read(_)) {
-                self.refresh_tree();
-
-                last_refresh = Instant::now();
+            self.sync_reader_diff();
+            if !self.exit {
+                terminal.draw(|frame| self.draw(frame))?;
             }
         }
         Ok(())
     }
 
-    fn handle_events(&mut self) -> io::Result<()> {
-        if event::poll(Duration::from_millis(100))?
-            && let Some(key) = event::read()?.as_key_press_event()
-        {
-            let (width, height) = crossterm::terminal::size()?;
-            self.handle_key_event(key, Rect::new(0, 0, width, height));
+    fn request_git_refresh(&mut self) {
+        if self.git_scan.is_none() && !self.exit {
+            self.git_scan = Some(GitScan::start(self.base_dir.clone()));
         }
-        Ok(())
+    }
+
+    fn require_git_refresh(&mut self) {
+        if self.exit {
+            return;
+        }
+        if self.git_scan.is_some() {
+            self.git_refresh_pending = true;
+        } else {
+            self.request_git_refresh();
+        }
+    }
+
+    pub(crate) async fn shutdown_background(&mut self) -> Result<(), tokio::task::JoinError> {
+        self.git_refresh_pending = false;
+        self.diff_jobs.cancel();
+        self.diff_probes.cancel();
+        self.file_refresh.cancel();
+        let git_result = if let Some(mut scan) = self.git_scan.take() {
+            scan.cancel();
+            // Cancellation deliberately discards the scan result, but task panics are reported.
+            (&mut scan.task).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        let diff_result = self.diff_jobs.shutdown().await;
+        let probe_result = self.diff_probes.shutdown().await;
+        let file_result = self.file_refresh.shutdown().await;
+        git_result
+            .and(diff_result)
+            .and(probe_result)
+            .and(file_result)
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent, screen: Rect) {
@@ -263,12 +379,25 @@ impl App {
         let Some(entry) = self.selected_entry() else {
             return;
         };
+        if entry.origin.is_virtual() && entry.is_dir {
+            self.error = Some("Restore this directory before creating entries inside it".into());
+            return;
+        }
         let directory = if entry.is_dir {
             Some(entry.path.clone())
         } else {
             entry.path.parent().map(std::path::Path::to_path_buf)
         };
         if let Some(directory) = directory {
+            if self
+                .visible
+                .iter()
+                .any(|entry| entry.origin.is_virtual() && entry.path == directory)
+            {
+                self.error =
+                    Some("Restore the parent directory before creating entries inside it".into());
+                return;
+            }
             self.error = None;
             self.mode = Mode::Create {
                 kind,
@@ -282,6 +411,10 @@ impl App {
         let Some(entry) = self.selected_entry() else {
             return;
         };
+        if entry.origin.is_virtual() {
+            self.error = Some("This entry is already absent from disk".into());
+            return;
+        }
         if entry.path == self.base_dir {
             self.error = Some("Cannot delete the tree root".into());
             return;
@@ -359,6 +492,9 @@ impl App {
                 }
             }
         };
+        if result.is_ok() || matches!(kind, CreateKind::Structure) {
+            self.require_git_refresh();
+        }
         match result {
             Ok(path) => {
                 self.mode = Mode::Navigation;
@@ -401,6 +537,7 @@ impl App {
         let path = path.clone();
         let index = *index;
         let result = delete_entry(&self.base_dir, &path);
+        self.require_git_refresh();
         let deleted = result.is_ok();
         self.error = result.err().map(|error| format!("{error:#}"));
         if deleted {
@@ -424,6 +561,13 @@ impl App {
     }
 
     fn exit(&mut self) {
+        self.file_refresh.cancel();
+        self.diff_jobs.cancel();
+        self.diff_probes.cancel();
+        self.git_refresh_pending = false;
+        if let Some(scan) = &self.git_scan {
+            scan.cancel();
+        }
         self.theme_store.cancel();
         if let Some(catalog) = &self.syntax_catalog {
             catalog.cancel();

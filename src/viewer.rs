@@ -1,3 +1,4 @@
+pub(crate) mod input;
 mod source;
 mod worker;
 
@@ -6,7 +7,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-pub(crate) use source::{Page, View};
+pub(crate) use input::{ContentVersion, Snapshot};
+pub(crate) use source::{FileVersion, Page, View};
 use worker::{Client, Command};
 
 #[derive(Debug)]
@@ -20,6 +22,7 @@ pub(crate) struct Viewer {
     pub viewport: (usize, usize),
     client: Client,
     request_id: u64,
+    pending_view: Option<View>,
     syntax: crate::syntax::Client,
     pub syntax_theme: Option<Arc<syntect::highlighting::Theme>>,
     pub syntax_page: Option<crate::syntax::HighlightedPage>,
@@ -28,8 +31,16 @@ pub(crate) struct Viewer {
 
 impl Viewer {
     pub fn open(path: PathBuf) -> std::io::Result<Self> {
-        let client = Client::start(path.clone())?;
-        let syntax = crate::syntax::Client::start(path.clone())?;
+        Self::open_input(path, None)
+    }
+
+    pub fn open_snapshot(path: PathBuf, snapshot: Snapshot) -> std::io::Result<Self> {
+        Self::open_input(path, Some(snapshot))
+    }
+
+    fn open_input(path: PathBuf, snapshot: Option<Snapshot>) -> std::io::Result<Self> {
+        let client = Client::start(path.clone(), snapshot.clone())?;
+        let syntax = crate::syntax::Client::start(path.clone(), snapshot)?;
         Ok(Self {
             path,
             page: None,
@@ -40,6 +51,7 @@ impl Viewer {
             viewport: (0, 0),
             client,
             request_id: 0,
+            pending_view: None,
             syntax,
             syntax_theme: Some(crate::syntax::themes::builtin()),
             syntax_page: None,
@@ -49,14 +61,14 @@ impl Viewer {
 
     pub fn view(&self) -> View {
         let mut view = self.page.as_ref().map_or(
-            View {
+            self.pending_view.clone().unwrap_or(View {
                 selected: 1,
                 top: 1,
                 left: 0,
                 height: self.viewport.0,
                 width: self.viewport.1,
                 hit: None,
-            },
+            }),
             |page| page.view.clone(),
         );
         view.height = self.viewport.0.max(1);
@@ -64,16 +76,17 @@ impl Viewer {
         view
     }
 
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self) {
         if let Some(response) = self.client.poll() {
             if response.id != self.request_id {
-                return false;
+                return;
             }
             self.busy = false;
             match response.result {
                 Ok(Some(page)) => {
                     self.message = page.notice.clone();
                     self.page = Some(page);
+                    self.pending_view = None;
                     self.request_syntax();
                 }
                 Ok(None) => {
@@ -81,11 +94,7 @@ impl Viewer {
                     self.request_syntax();
                 }
                 Err(error) => {
-                    self.invalidated = true;
-                    self.syntax.cancel();
-                    self.syntax_page = None;
-                    self.message = Some(format!("{error}. Close and reopen the file."));
-                    return self.page.is_none();
+                    self.invalidate(format!("{error}. Waiting for file to become available."));
                 }
             }
         }
@@ -104,7 +113,6 @@ impl Viewer {
                 Err(error) => self.syntax_message = Some(error),
             }
         }
-        false
     }
 
     pub fn set_syntax_theme(&mut self, theme: Option<Arc<syntect::highlighting::Theme>>) {
@@ -164,6 +172,43 @@ impl Viewer {
         self.syntax.cancel();
         self.busy = false;
         self.message = Some("Cancelled".into());
+    }
+
+    pub fn invalidate(&mut self, message: String) {
+        let mut view = self.view();
+        view.hit = None;
+        self.cancel();
+        self.pending_view = Some(view);
+        self.page = None;
+        self.invalidated = true;
+        self.syntax_page = None;
+        self.message = Some(message);
+    }
+
+    pub fn reopen(&mut self) -> std::io::Result<()> {
+        let mut view = self.view();
+        view.hit = None;
+        let mut replacement = Self::open(self.path.clone())?;
+        replacement.viewport = self.viewport;
+        replacement.query = self.query.clone();
+        replacement.syntax_theme = self.syntax_theme.clone();
+        replacement.pending_view = Some(view.clone());
+        self.cancel();
+        *self = replacement;
+        self.load(view);
+        Ok(())
+    }
+
+    pub fn needs_reload(&self) -> bool {
+        !self.busy && self.page.is_none() && self.pending_view.is_some()
+    }
+
+    pub fn restore(&mut self, mut view: View, query: String) {
+        view.hit = None;
+        self.viewport = (view.height, view.width);
+        self.pending_view = Some(view.clone());
+        self.query = query;
+        self.load(view);
     }
 
     pub fn progress(&self) -> String {

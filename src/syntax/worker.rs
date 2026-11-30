@@ -1,5 +1,6 @@
 use super::{HighlightedPage, StyledRange};
 use crate::viewer::Page;
+use crate::viewer::{Snapshot, input::Stream};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -39,7 +40,7 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub fn start(path: PathBuf) -> std::io::Result<Self> {
+    pub fn start(path: PathBuf, snapshot: Option<Snapshot>) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
         let (outgoing, results) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicU64::new(0));
@@ -49,7 +50,7 @@ impl Client {
         std::thread::Builder::new()
             .name("loom-syntax".into())
             .spawn(move || {
-                let mut engine = Engine::open(&path);
+                let mut engine = Engine::open(&path, snapshot);
                 while let Ok(request) = incoming.recv() {
                     let cancelled = || {
                         done.load(Ordering::Relaxed) || state.load(Ordering::Relaxed) != request.id
@@ -117,7 +118,7 @@ struct Checkpoint {
 }
 struct Engine {
     path: PathBuf,
-    reader: BufReader<File>,
+    reader: BufReader<Stream>,
     length: u64,
     modified: Option<SystemTime>,
     syntax: Option<usize>,
@@ -131,27 +132,38 @@ fn syntaxes() -> &'static SyntaxSet {
 }
 
 impl Engine {
-    fn open(path: &Path) -> Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "Only regular files can be highlighted"
-        );
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
+    fn open(path: &Path, snapshot: Option<Snapshot>) -> Result<Self> {
+        let (stream, length, modified) = if let Some(snapshot) = snapshot {
+            let length = snapshot.text.len() as u64;
+            (
+                Stream::Snapshot(std::io::Cursor::new(snapshot)),
+                length,
+                None,
+            )
+        } else {
+            let metadata = fs::symlink_metadata(path)?;
             ensure!(
-                metadata.file_attributes() & 0x400 == 0,
-                "Cannot highlight reparse points"
+                metadata.file_type().is_file(),
+                "Only regular files can be highlighted"
             );
-        }
-        let file = File::open(path)?;
-        let opened = file.metadata()?;
-        ensure!(
-            opened.len() == metadata.len() && opened.modified().ok() == metadata.modified().ok(),
-            "File changed while opening"
-        );
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    metadata.file_attributes() & 0x400 == 0,
+                    "Cannot highlight reparse points"
+                );
+            }
+            let file = File::open(path)?;
+            let opened = file.metadata()?;
+            ensure!(
+                opened.len() == metadata.len()
+                    && opened.modified().ok() == metadata.modified().ok(),
+                "File changed while opening"
+            );
+            (Stream::File(file), opened.len(), opened.modified().ok())
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, stream);
         let mut first = Vec::new();
         read_line(&mut reader, &mut first)?;
         let first = std::str::from_utf8(&first).unwrap_or("");
@@ -178,18 +190,18 @@ impl Engine {
         Ok(Self {
             path: path.into(),
             reader,
-            length: opened.len(),
-            modified: opened.modified().ok(),
+            length,
+            modified,
             syntax,
             checkpoints: VecDeque::new(),
             theme: None,
         })
     }
     fn unchanged(&self) -> Result<()> {
-        for metadata in [
-            self.reader.get_ref().metadata()?,
-            fs::symlink_metadata(&self.path)?,
-        ] {
+        let Some(file) = self.reader.get_ref().file() else {
+            return Ok(());
+        };
+        for metadata in [file.metadata()?, fs::symlink_metadata(&self.path)?] {
             ensure!(
                 metadata.is_file()
                     && metadata.len() == self.length

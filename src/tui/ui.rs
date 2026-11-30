@@ -1,11 +1,13 @@
-use super::{App, CreateKind, Mode};
+use super::{App, CreateKind, Mode, tree::TreeEntry};
+use crate::git::GitSummary;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Clear, HighlightSpacing, List, ListItem, Paragraph, Wrap},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const READ_HINTS: &[(&str, &str)] = &[
@@ -15,9 +17,25 @@ const READ_HINTS: &[(&str, &str)] = &[
     ("Home/End", "first/last"),
     ("g", "go to line"),
     ("/", "search"),
-    ("n/N", "next/previous"),
+    ("n/N", "next/previous change"),
+    ("Tab", "working/staged"),
+    ("v", "view change"),
     ("t", "syntax theme"),
     ("Esc", "back"),
+    ("Ctrl+C", "quit"),
+];
+const SEARCH_HINTS: &[(&str, &str)] = &[
+    ("Up/Down", "line"),
+    ("Left/Right", "scroll"),
+    ("PgUp/PgDn", "page"),
+    ("Home/End", "first/last"),
+    ("g", "go to line"),
+    ("/", "search"),
+    ("n/N", "next/previous match"),
+    ("Tab", "working/staged"),
+    ("v", "view change"),
+    ("t", "syntax theme"),
+    ("Esc", "clear search"),
     ("Ctrl+C", "quit"),
 ];
 const PROMPT_HINTS: &[(&str, &str)] = &[
@@ -28,16 +46,30 @@ const PROMPT_HINTS: &[(&str, &str)] = &[
     ("Ctrl+C", "quit"),
 ];
 const BUSY_HINTS: &[(&str, &str)] = &[("Esc", "cancel operation"), ("Ctrl+C", "quit")];
+const DIFF_HINTS: &[(&str, &str)] = &[
+    ("Up/Down", "scroll"),
+    ("Left/Right", "horizontal"),
+    ("PgUp/PgDn", "page"),
+    ("Home/End", "first/last"),
+    ("Esc", "close diff"),
+    ("Ctrl+C", "quit"),
+];
 
 impl App {
     pub(super) fn screen_layout(&self, screen: Rect) -> [Rect; 3] {
         // Loading must not resize the viewport and trigger another page request.
         let hint_rows = if matches!(self.mode, Mode::Read(_)) {
-            [READ_HINTS, PROMPT_HINTS, BUSY_HINTS]
-                .into_iter()
-                .map(|actions| hint_lines(actions, screen.width).len())
-                .max()
-                .unwrap_or(0)
+            [
+                READ_HINTS,
+                SEARCH_HINTS,
+                PROMPT_HINTS,
+                BUSY_HINTS,
+                DIFF_HINTS,
+            ]
+            .into_iter()
+            .map(|actions| hint_lines(actions, screen.width).len())
+            .max()
+            .unwrap_or(0)
         } else {
             self.key_hints(screen.width).len()
         };
@@ -126,19 +158,28 @@ impl App {
     }
 
     fn draw_tree(&mut self, frame: &mut Frame, tree_area: Rect) {
+        let mut block = Block::bordered().title(self.base_dir.display().to_string());
+        let highlight_symbol = "> ";
+        let width =
+            usize::from(block.inner(tree_area).width).saturating_sub(highlight_symbol.width());
         let items: Vec<ListItem> = self
             .visible
             .iter()
-            .map(|entry| ListItem::new(entry.display_line.clone()))
+            .map(|entry| ListItem::new(tree_line(entry, width)))
             .collect();
 
-        let mut block = Block::bordered().title(self.base_dir.display().to_string());
-        if let Some(error) = self.error.as_ref().or(self.refresh_error.as_ref()) {
+        if let Some(error) = self
+            .error
+            .as_ref()
+            .or(self.refresh_error.as_ref())
+            .or(self.git_error.as_ref())
+        {
             block = block.title_bottom(Line::from(error.as_str()).red());
         }
         let list = List::new(items)
             .block(block)
-            .highlight_symbol("> ")
+            .highlight_symbol(highlight_symbol)
+            .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::default().bg(Color::White));
 
         frame.render_stateful_widget(list, tree_area, &mut self.list_state);
@@ -255,6 +296,7 @@ impl App {
                 ("Esc", "cancel"),
                 ("Ctrl+C", "quit"),
             ],
+            Mode::Read(reader) if reader.comparison.is_some() => DIFF_HINTS,
             Mode::Read(reader) if reader.syntax_picker.is_some() => &[
                 ("Up/Down", "choose"),
                 ("Enter", "apply"),
@@ -263,6 +305,7 @@ impl App {
             ],
             Mode::Read(reader) if reader.prompt.is_some() => PROMPT_HINTS,
             Mode::Read(reader) if reader.viewer.busy => BUSY_HINTS,
+            Mode::Read(reader) if !reader.viewer.query.is_empty() => SEARCH_HINTS,
             Mode::Read(_) => READ_HINTS,
             Mode::ThemePicker(_) => &[
                 ("Up/Down", "choose"),
@@ -273,6 +316,118 @@ impl App {
         };
         hint_lines(actions, width)
     }
+}
+
+fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
+    let prefix = text_prefix(&entry.prefix, width);
+    let mut used = prefix.width();
+    let mut spans = vec![Span::raw(prefix.to_owned())];
+    if used < entry.prefix.width() {
+        return Line::from(spans);
+    }
+
+    let icon_width = entry.icon.glyph.width().unwrap_or(0);
+    if icon_width > width.saturating_sub(used) {
+        return Line::from(spans);
+    }
+    spans.push(Span::styled(
+        entry.icon.glyph.to_string(),
+        Style::default().fg(entry.icon.color),
+    ));
+    used += icon_width;
+    if used == width {
+        return Line::from(spans);
+    }
+    spans.push(Span::raw(" "));
+    used += 1;
+
+    const STATUS_WIDTH: usize = 7;
+    let first_name_width = entry
+        .name
+        .graphemes(true)
+        .next()
+        .map_or(0, UnicodeWidthStr::width);
+    let show_status = width.saturating_sub(used) >= STATUS_WIDTH + 1 + first_name_width.max(1);
+    let name_width = width.saturating_sub(used + if show_status { STATUS_WIDTH + 1 } else { 0 });
+    let name = if entry.name.width() <= name_width {
+        entry.name.clone()
+    } else if name_width == 0 {
+        String::new()
+    } else {
+        format!("{}…", text_prefix(&entry.name, name_width - 1))
+    };
+    used += name.width();
+    spans.push(Span::styled(
+        name,
+        if entry.origin.is_virtual() {
+            Style::default().fg(Color::Red)
+        } else {
+            git_name_style(entry.git_summary)
+        },
+    ));
+
+    if show_status {
+        let marks = git_marks(entry.git_summary);
+        let marks_width: usize = marks.iter().map(Span::width).sum();
+        spans.push(Span::raw(
+            " ".repeat(width.saturating_sub(used + marks_width)),
+        ));
+        spans.extend(marks);
+    }
+    Line::from(spans)
+}
+
+fn text_prefix(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let grapheme_width = grapheme.width();
+        if used + grapheme_width > width {
+            break;
+        }
+        used += grapheme_width;
+        end = index + grapheme.len();
+    }
+    &text[..end]
+}
+
+fn git_name_style(summary: GitSummary) -> Style {
+    let color = if summary.conflicted {
+        Color::Red
+    } else if summary.ignored {
+        Color::DarkGray
+    } else if summary.has_modified {
+        Color::Yellow
+    } else if summary.has_new {
+        Color::Green
+    } else {
+        return Style::default();
+    };
+    Style::default().fg(color)
+}
+
+fn git_marks(summary: GitSummary) -> Vec<Span<'static>> {
+    if summary.conflicted {
+        return vec![Span::styled("!", Style::default().fg(Color::Red))];
+    }
+    if summary.ignored {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for (present, symbol, color) in [
+        (summary.staged, "✓", Color::Cyan),
+        (summary.unstaged, "M", Color::Yellow),
+        (summary.deleted, "D", Color::Red),
+        (summary.untracked, "?", Color::Green),
+    ] {
+        if present {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(symbol, Style::default().fg(color)));
+        }
+    }
+    spans
 }
 
 fn hint_lines(actions: &'static [(&str, &str)], width: u16) -> Vec<Line<'static>> {
