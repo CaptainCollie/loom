@@ -8,6 +8,10 @@ pub(super) struct TextInput {
 }
 
 impl TextInput {
+    pub(super) fn from_text(text: String) -> Self {
+        let cursor = text.chars().count();
+        Self { text, cursor }
+    }
     pub(super) fn text(&self) -> &str {
         &self.text
     }

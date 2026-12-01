@@ -1,5 +1,6 @@
 use super::{App, CreateKind, Mode};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -18,17 +19,36 @@ pub(super) enum Operation {
     Delete {
         path: PathBuf,
     },
+    Rename {
+        path: PathBuf,
+        name: String,
+        expanded: Arc<HashSet<PathBuf>>,
+        size: Option<super::sizes::RenameSize>,
+    },
 }
 
 #[derive(Debug, Clone)]
 enum Change {
     CreatedIn(PathBuf),
     Deleted(PathBuf),
+    Renamed(PathBuf),
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Created(PathBuf),
+    Deleted,
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+        expanded: Arc<HashSet<PathBuf>>,
+        size: Option<super::sizes::RenameSize>,
+    },
 }
 
 #[derive(Debug)]
 struct Job {
-    task: JoinHandle<anyhow::Result<Option<PathBuf>>>,
+    task: JoinHandle<anyhow::Result<Outcome>>,
     cancelled: Arc<AtomicBool>,
     selection: Option<PathBuf>,
     change: Change,
@@ -46,7 +66,7 @@ pub(super) struct FileOps {
 }
 
 pub(super) struct Completion {
-    result: Result<anyhow::Result<Option<PathBuf>>, JoinError>,
+    result: Result<anyhow::Result<Outcome>, JoinError>,
     selection: Option<PathBuf>,
     change: Change,
 }
@@ -64,6 +84,7 @@ impl FileOps {
         let change = match &operation {
             Operation::Create { directory, .. } => Change::CreatedIn(directory.clone()),
             Operation::Delete { path } => Change::Deleted(path.clone()),
+            Operation::Rename { path, .. } => Change::Renamed(path.clone()),
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
@@ -72,7 +93,29 @@ impl FileOps {
             match operation {
                 Operation::Delete { path } => {
                     files::delete_entry(&base, &path, &flag)?;
-                    Ok(None)
+                    Ok(Outcome::Deleted)
+                }
+                Operation::Rename {
+                    path,
+                    name,
+                    expanded,
+                    size,
+                } => {
+                    let to = files::rename_entry(&base, &path, &name, &flag)?;
+                    let renamed = expanded
+                        .iter()
+                        .map(|entry| {
+                            entry
+                                .strip_prefix(&path)
+                                .map_or_else(|_| entry.clone(), |relative| to.join(relative))
+                        })
+                        .collect();
+                    Ok(Outcome::Renamed {
+                        from: path,
+                        to,
+                        expanded: Arc::new(renamed),
+                        size,
+                    })
                 }
                 Operation::Create {
                     directory,
@@ -94,7 +137,7 @@ impl FileOps {
                             directory
                         }
                     };
-                    Ok(Some(path))
+                    Ok(Outcome::Created(path))
                 }
             }
         });
@@ -138,15 +181,33 @@ impl App {
         self.file_ops
             .start(self.base_dir.clone(), operation, selection);
         self.error = None;
-        self.mode = Mode::Navigation;
+        if !matches!(self.mode, Mode::Rename { .. }) {
+            self.mode = Mode::Navigation;
+        }
     }
     pub(super) fn apply_file_operation(&mut self, completion: Completion) {
         let affected = match (&completion.result, &completion.change) {
-            (Ok(Ok(Some(path))), Change::CreatedIn(_)) => path.clone(),
-            (_, Change::CreatedIn(path) | Change::Deleted(path)) => path.clone(),
+            (Ok(Ok(Outcome::Created(path))), Change::CreatedIn(_)) => path.clone(),
+            (_, Change::CreatedIn(path) | Change::Deleted(path) | Change::Renamed(path)) => {
+                path.clone()
+            }
         };
+        let mut renamed = false;
         match completion.result {
-            Ok(Ok(path)) => {
+            Ok(Ok(Outcome::Renamed {
+                from,
+                to,
+                expanded,
+                size,
+            })) => {
+                self.sizes.notify_renamed(&from, &to, size);
+                self.tree.renamed(expanded);
+                self.selection_after_refresh = Some(to);
+                self.mode = Mode::Navigation;
+                self.error = None;
+                renamed = true;
+            }
+            Ok(Ok(outcome)) => {
                 self.error = None;
                 if let Change::Deleted(path) = &completion.change {
                     Arc::make_mut(&mut self.tree.expanded).retain(|entry| !entry.starts_with(path));
@@ -155,13 +216,18 @@ impl App {
                     if let Change::CreatedIn(directory) = completion.change {
                         Arc::make_mut(&mut self.tree.expanded).insert(directory);
                     }
-                    self.selection_after_refresh = path;
+                    self.selection_after_refresh = match outcome {
+                        Outcome::Created(path) => Some(path),
+                        _ => None,
+                    };
                 }
             }
             Ok(Err(error)) => self.error = Some(format!("{error:#}")),
             Err(error) => self.error = Some(format!("File operation failed: {error}")),
         }
-        self.sizes.notify_changed(&affected);
+        if !renamed {
+            self.sizes.notify_changed(&affected);
+        }
         self.require_git_refresh();
         self.rebuild_visible();
     }

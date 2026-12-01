@@ -98,7 +98,9 @@ impl<'a> TreeSource<'a> {
                             origin: EntryOrigin::Git(mode),
                         });
                     }
-                    Err(error) => return Err(error),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                    // Report inaccessible branches when their directory is expanded.
+                    Err(_) => break,
                 }
             }
         }

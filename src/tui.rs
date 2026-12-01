@@ -60,6 +60,10 @@ pub(crate) struct App {
 #[derive(Debug)]
 enum Mode {
     Navigation,
+    Rename {
+        path: PathBuf,
+        input: TextInput,
+    },
     Create {
         kind: CreateKind,
         input: TextInput,
@@ -320,7 +324,10 @@ impl App {
             self.exit();
             return;
         }
-        let text_input = (matches!(self.mode, Mode::Create { .. })
+        if matches!(self.mode, Mode::Rename { .. }) && self.file_ops.busy() {
+            return;
+        }
+        let text_input = (matches!(self.mode, Mode::Create { .. } | Mode::Rename { .. })
             || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some()))
             && matches!(key_event.code, KeyCode::Char(ch) if !ch.is_control())
             && (!key_event
@@ -354,8 +361,9 @@ impl App {
                     | KeyCode::Up
                     | KeyCode::Down
                     | KeyCode::Enter
+                    | KeyCode::F(2)
             ),
-            Mode::Create { .. } => matches!(
+            Mode::Create { .. } | Mode::Rename { .. } => matches!(
                 key_event.code,
                 KeyCode::Char(_)
                     | KeyCode::Backspace
@@ -379,6 +387,7 @@ impl App {
         match &self.mode {
             Mode::Navigation => self.handle_navigation_key(key_event),
             Mode::Create { .. } => self.handle_create_key(key_event),
+            Mode::Rename { .. } => self.handle_rename_key(key_event),
             Mode::ConfirmDelete { .. } => self.handle_delete_key(key_event, screen),
             Mode::Read(_) => self.handle_read_key(key_event),
             Mode::ThemePicker(_) => self.handle_theme_key(key_event),
@@ -400,6 +409,7 @@ impl App {
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => self.exit(),
             KeyCode::Backspace => self.begin_deletion(),
+            KeyCode::F(2) => self.begin_rename(),
             KeyCode::Char('f') => self.begin_creation(CreateKind::File),
             KeyCode::Char('d') => self.begin_creation(CreateKind::Directory),
             KeyCode::Char('s') => self.begin_creation(CreateKind::Structure),
@@ -450,6 +460,68 @@ impl App {
             }
             KeyCode::Enter => self.open_reader(),
             _ => {}
+        }
+    }
+
+    fn begin_rename(&mut self) {
+        if self.file_ops.busy() {
+            self.error = Some("A file operation is already running; Esc cancels it".into());
+            return;
+        }
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        if entry.origin.is_virtual() || entry.path == self.base_dir {
+            self.error = Some("Cannot rename the tree root or an entry absent from disk".into());
+            return;
+        }
+        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+            self.error = Some("Cannot edit a name that is not valid UTF-8".into());
+            return;
+        };
+        self.mode = Mode::Rename {
+            path: entry.path.clone(),
+            input: TextInput::from_text(name.to_owned()),
+        };
+        self.error = None;
+    }
+
+    fn handle_rename_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Navigation;
+                self.error = None;
+            }
+            KeyCode::Enter => {
+                let Mode::Rename { path, input } = &self.mode else {
+                    return;
+                };
+                if path.file_name().is_some_and(|name| name == input.text()) {
+                    self.mode = Mode::Navigation;
+                    return;
+                }
+                let path = path.clone();
+                let name = input.text().to_owned();
+                let size = self.sizes.prepare_rename(&path);
+                self.start_file_operation(file_ops::Operation::Rename {
+                    path,
+                    name,
+                    expanded: Arc::clone(&self.tree.expanded),
+                    size,
+                });
+            }
+            _ => {
+                let Mode::Rename { input, .. } = &mut self.mode else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Char(ch) if !ch.is_control() => input.insert(ch),
+                    KeyCode::Backspace => input.backspace(),
+                    KeyCode::Left => input.move_left(),
+                    KeyCode::Right => input.move_right(),
+                    _ => {}
+                }
+            }
         }
     }
 

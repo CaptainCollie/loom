@@ -31,10 +31,16 @@ pub(super) struct Snapshot {
 }
 
 #[derive(Debug)]
+pub(super) struct Update {
+    pub snapshot: Option<Snapshot>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug)]
 struct Job {
     request: Request,
     flag: Arc<AtomicBool>,
-    task: JoinHandle<io::Result<Option<Snapshot>>>,
+    task: JoinHandle<io::Result<Update>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -44,7 +50,7 @@ impl Drop for Job {
 
 pub(in crate::tui) struct Completion {
     pub(super) request: Request,
-    pub(super) result: Result<io::Result<Option<Snapshot>>, JoinError>,
+    pub(super) result: Result<io::Result<Update>, JoinError>,
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +129,7 @@ impl Jobs {
     }
 }
 
-fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot>> {
+fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Update> {
     let git = request.git.as_deref();
     let summary = |path: &std::path::Path, is_dir| {
         git.map(|git| git.summary_for(path, is_dir))
@@ -142,9 +148,11 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot
             &request.theme,
         ),
         name: ".".into(),
+        read_error: None,
         is_dir: true,
         git_summary: summary(&request.base, true),
     }];
+    let mut warning = None;
     if request.expanded.contains(&request.base) {
         let source = TreeSource::new(&request.base, git, cancelled)?;
         let mut pending = Vec::new();
@@ -166,6 +174,7 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot
                 origin: child.origin,
                 icon: icon_for(&child.path, child.is_dir, expanded, false, &request.theme),
                 name: child.name.to_string_lossy().into_owned(),
+                read_error: None,
                 prefix: format!("{prefix}{}", if last { "└── " } else { "├── " }),
                 git_summary: summary(&child.path, child.is_dir),
                 path: child.path.clone(),
@@ -173,7 +182,18 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot
             };
             entries.push(entry);
             if child.is_dir && expanded {
-                let children = source.entries(&child.path, cancelled)?;
+                let children = match source.entries(&child.path, cancelled) {
+                    Ok(children) => children,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                    Err(error) => {
+                        let message = format!("Cannot read '{}': {error}", child.path.display());
+                        warning.get_or_insert_with(|| message.clone());
+                        if let Some(entry) = entries.last_mut() {
+                            entry.read_error = Some(message);
+                        }
+                        continue;
+                    }
+                };
                 let count = children.len();
                 let prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
                 for (index, child) in children.into_iter().enumerate().rev() {
@@ -189,7 +209,10 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot
         ));
     }
     if entries.as_slice() == request.previous.as_ref() {
-        return Ok(None);
+        return Ok(Update {
+            snapshot: None,
+            warning,
+        });
     }
     let index = entries
         .iter()
@@ -202,8 +225,11 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Option<Snapshot
             )
         })
         .collect();
-    Ok(Some(Snapshot {
-        entries: entries.into(),
-        index,
-    }))
+    Ok(Update {
+        snapshot: Some(Snapshot {
+            entries: entries.into(),
+            index,
+        }),
+        warning,
+    })
 }

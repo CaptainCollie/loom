@@ -142,7 +142,7 @@ impl App {
             self.draw_syntax_picker(frame, content_area);
         } else {
             let input_height = match &self.mode {
-                Mode::Create { .. } => 4,
+                Mode::Create { .. } | Mode::Rename { .. } => 4,
                 _ => 0,
             };
 
@@ -189,6 +189,10 @@ impl App {
         if let Some(error) = self
             .error
             .as_ref()
+            .or_else(|| {
+                self.selected_entry()
+                    .and_then(|entry| entry.read_error.as_ref())
+            })
             .or(self.refresh_error.as_ref())
             .or(self.git_error.as_ref())
         {
@@ -215,30 +219,37 @@ impl App {
     }
 
     fn draw_create_input(&self, frame: &mut Frame, input_area: Rect) {
-        if let Mode::Create {
-            kind,
-            input,
-            directory,
-        } = &self.mode
-        {
-            let title = match kind {
-                CreateKind::File => " Create new file ",
-                CreateKind::Directory => " Create new dir ",
-                CreateKind::Structure => " Create structure ",
-            };
-            let block = Block::bordered().title(title);
-
-            let inner = block.inner(input_area);
-            frame.render_widget(block.style(Style::default().fg(Color::Yellow)), input_area);
-            let [directory_area, name_area] =
-                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-            frame.render_widget(
-                Paragraph::new(format!("Current dir: {}", directory.display())).blue(),
-                directory_area,
-            );
-            if name_area.width > 0 && name_area.height > 0 {
-                let (visible, cursor_x) = input.visible(usize::from(name_area.width));
-                frame.render_widget(Paragraph::new(visible).blue(), name_area);
+        let (title, input, directory) = match &self.mode {
+            Mode::Create {
+                kind,
+                input,
+                directory,
+            } => {
+                let title = match kind {
+                    CreateKind::File => " Create new file ",
+                    CreateKind::Directory => " Create new dir ",
+                    CreateKind::Structure => " Create structure ",
+                };
+                (title, input, directory.as_path())
+            }
+            Mode::Rename { path, input } => {
+                (" Rename ", input, path.parent().unwrap_or(&self.base_dir))
+            }
+            _ => return,
+        };
+        let block = Block::bordered().title(title);
+        let inner = block.inner(input_area);
+        frame.render_widget(block.style(Style::default().fg(Color::Yellow)), input_area);
+        let [directory_area, name_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        frame.render_widget(
+            Paragraph::new(format!("Current dir: {}", directory.display())).blue(),
+            directory_area,
+        );
+        if name_area.width > 0 && name_area.height > 0 {
+            let (visible, cursor_x) = input.visible(usize::from(name_area.width));
+            frame.render_widget(Paragraph::new(visible).blue(), name_area);
+            if !self.file_ops.busy() {
                 frame
                     .set_cursor_position(Position::new(name_area.x + cursor_x as u16, name_area.y));
             }
@@ -299,7 +310,16 @@ impl App {
                 ("t", "theme"),
                 ("Enter", "read"),
                 ("Backspace", "delete"),
+                ("F2", "rename"),
                 ("q", "quit"),
+                ("Ctrl+C", "quit"),
+            ],
+            Mode::Rename { .. } if self.file_ops.busy() => BUSY_HINTS,
+            Mode::Rename { .. } => &[
+                ("Enter", "rename"),
+                ("Esc", "cancel"),
+                ("Left/Right", "cursor"),
+                ("Backspace", "erase"),
                 ("Ctrl+C", "quit"),
             ],
             Mode::Create { .. } => &[
@@ -345,14 +365,16 @@ fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
         return Line::from(spans);
     }
 
-    let icon_width = entry.icon.glyph.width().unwrap_or(0);
+    let (glyph, color) = if entry.read_error.is_some() {
+        ('!', Color::Red)
+    } else {
+        (entry.icon.glyph, entry.icon.color)
+    };
+    let icon_width = glyph.width().unwrap_or(0);
     if icon_width > width.saturating_sub(used) {
         return Line::from(spans);
     }
-    spans.push(Span::styled(
-        entry.icon.glyph.to_string(),
-        Style::default().fg(entry.icon.color),
-    ));
+    spans.push(Span::styled(glyph.to_string(), Style::default().fg(color)));
     used += icon_width;
     if used == width {
         return Line::from(spans);

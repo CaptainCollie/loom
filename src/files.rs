@@ -8,6 +8,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::parser::Node;
 
+mod rename;
+pub(crate) use rename::rename_entry;
+
 pub(crate) fn create_file(directory: &Path, name: &str) -> Result<PathBuf> {
     let target = single_name_path(directory, name)?;
     OpenOptions::new()
@@ -178,11 +181,35 @@ fn create_node(
                     format!("Failed to create directory '{}'", parent.display())
                 })?;
             }
-            OpenOptions::new()
-                .create(true)
-                .append(true)
+            match fs::metadata(&target) {
+                Ok(metadata) if !metadata.is_file() => {
+                    bail!("Not a regular file: '{}'", target.display());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Cannot inspect '{}'", target.display()));
+                }
+            }
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // A concurrent replacement with a FIFO must not block cancellation or shutdown.
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let file = options
                 .open(&target)
                 .with_context(|| format!("Failed to create file '{}'", target.display()))?;
+            if !file
+                .metadata()
+                .with_context(|| format!("Cannot inspect opened file '{}'", target.display()))?
+                .is_file()
+            {
+                bail!("Not a regular file: '{}'", target.display());
+            }
         }
         Node::Dir { name, children } => {
             let target_dir = safe_join(current_dir, name)?;

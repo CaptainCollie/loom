@@ -26,6 +26,7 @@ pub(super) struct TreeEntry {
     pub prefix: String,
     pub icon: Icon,
     pub name: String,
+    pub read_error: Option<String>,
     pub is_dir: bool,
     pub git_summary: GitSummary,
 }
@@ -43,6 +44,11 @@ pub(super) struct TreeState {
 }
 
 impl TreeState {
+    pub(super) fn renamed(&mut self, expanded: Arc<HashSet<PathBuf>>) {
+        let previous = std::mem::replace(&mut self.expanded, Arc::clone(&expanded));
+        let committed = std::mem::replace(&mut self.committed, expanded);
+        self.retire((previous, committed));
+    }
     pub(super) fn retire(&mut self, value: impl Send + 'static) {
         self.jobs.retire(value);
     }
@@ -55,6 +61,7 @@ impl TreeState {
             prefix: String::new(),
             icon: icon_for(base, true, true, true, theme),
             name: ".".into(),
+            read_error: None,
             is_dir: true,
             git_summary: GitSummary::default(),
         }]
@@ -126,13 +133,13 @@ impl App {
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
         match result {
-            Ok(snapshot) => {
+            Ok(update) => {
                 let current = self.selected_entry().map(|entry| entry.path.clone());
                 let committed =
                     std::mem::replace(&mut self.tree.committed, Arc::clone(&request.expanded));
                 self.tree.retire(committed);
-                self.refresh_error = None;
-                if let Some(snapshot) = snapshot {
+                self.refresh_error = update.warning;
+                if let Some(snapshot) = update.snapshot {
                     changed = true;
                     let entries = std::mem::replace(&mut self.tree.visible, snapshot.entries);
                     let index = std::mem::replace(&mut self.tree.index, snapshot.index);

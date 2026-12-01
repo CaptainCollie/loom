@@ -60,6 +60,12 @@ struct Selection {
     hint: Hint,
 }
 
+#[derive(Debug)]
+pub(super) struct RenameSize {
+    record: Record,
+    dirty: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
     Scan,
@@ -345,6 +351,70 @@ impl Sizes {
             self.uncertain = true;
             self.reconcile = false;
             self.schedule(EVENT_DELAY);
+        }
+    }
+    pub(super) fn prepare_rename(&mut self, path: &Path) -> Option<RenameSize> {
+        self.poll_watcher(None);
+        let snapshot = self.cache.get(path).map(|record| RenameSize {
+            record: record.clone(),
+            dirty: self.cache.invalidated(path, record)
+                || !record.published()
+                || self
+                    .importing
+                    .as_ref()
+                    .is_some_and(|import| related(&import.root, path)),
+        });
+        if self
+            .importing
+            .as_ref()
+            .is_some_and(|import| related(&import.root, path))
+        {
+            self.cancel_import();
+        }
+        if let Some(job) = &self.active
+            && related(&job.root, path)
+        {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &self.connecting
+            && related(&job.root, path)
+        {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(|guard| guard.root.starts_with(path))
+        {
+            self.detach();
+        }
+        snapshot
+    }
+    pub(super) fn notify_renamed(&mut self, old: &Path, new: &Path, snapshot: Option<RenameSize>) {
+        self.poll_watcher(None);
+        let snapshot = snapshot.map(|mut snapshot| {
+            snapshot.dirty |= snapshot.record.invalidated()
+                || self
+                    .cache
+                    .get(old)
+                    .is_some_and(|record| self.cache.invalidated(old, record));
+            snapshot
+        });
+        self.notify_changed(old);
+        self.notify_changed(new);
+        self.cache.remove(old);
+        self.cache.remove(new);
+        if let Some(mut snapshot) = snapshot {
+            snapshot.record.validity = if snapshot.dirty {
+                Validity::Invalidated
+            } else {
+                Validity::Unobserved
+            };
+            snapshot.record.indexed = false;
+            snapshot.record.proof = None;
+            if self.cache.insert(new.to_owned(), snapshot.record) {
+                self.cache.lose_index();
+            }
         }
     }
     fn schedule(&mut self, delay: Duration) {
@@ -803,7 +873,10 @@ impl App {
         if self.sizes.base.as_os_str().is_empty() {
             self.sizes.base.clone_from(&self.base_dir);
         }
-        let selected = if !self.exit && matches!(self.mode, Mode::Navigation) {
+        let selected = if !self.exit
+            && matches!(self.mode, Mode::Navigation)
+            && self.selection_after_refresh.is_none()
+        {
             self.selected_entry().map(|entry| Selection {
                 path: entry.path.clone(),
                 hint: entry.size_hint,

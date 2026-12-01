@@ -48,3 +48,12 @@ usvg = { version = "0.50.0", default-features = false }
 zip = { version = "9.8.2", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
