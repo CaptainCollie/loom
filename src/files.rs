@@ -1,6 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -24,7 +25,7 @@ pub(crate) fn create_directory(directory: &Path, name: &str) -> Result<PathBuf> 
     Ok(target)
 }
 
-pub(crate) fn delete_entry(base: &Path, target: &Path) -> Result<()> {
+pub(crate) fn delete_entry(base: &Path, target: &Path, cancelled: &AtomicBool) -> Result<()> {
     let relative = target
         .strip_prefix(base)
         .with_context(|| format!("Path is outside the tree: '{}'", target.display()))?;
@@ -51,8 +52,50 @@ pub(crate) fn delete_entry(base: &Path, target: &Path) -> Result<()> {
         );
     }
 
-    let metadata = fs::symlink_metadata(target)
-        .with_context(|| format!("Failed to inspect '{}'", target.display()))?;
+    let check_parent = |path: &Path| -> Result<()> {
+        check_cancel(cancelled)?;
+        let parent = path
+            .parent()
+            .context("Missing parent directory")?
+            .canonicalize()?;
+        if !parent.starts_with(&root) {
+            bail!("Parent directory is outside the tree: '{}'", path.display());
+        }
+        Ok(())
+    };
+    check_parent(target)?;
+    let metadata = fs::symlink_metadata(target)?;
+    if crate::file_metadata::kind(&metadata) != crate::file_metadata::Kind::Directory {
+        return remove_entry(target, &metadata);
+    }
+    let mut stack = vec![(target.to_owned(), fs::read_dir(target)?)];
+    while let Some((_, entries)) = stack.last_mut() {
+        check_cancel(cancelled)?;
+        match entries.next() {
+            Some(entry) => {
+                let path = entry?.path();
+                check_parent(&path)?;
+                let metadata = fs::symlink_metadata(&path)?;
+                if crate::file_metadata::kind(&metadata) == crate::file_metadata::Kind::Directory {
+                    let entries = fs::read_dir(&path)?;
+                    stack.push((path, entries));
+                } else {
+                    remove_entry(&path, &metadata)?;
+                }
+            }
+            None => {
+                if let Some((path, entries)) = stack.pop() {
+                    drop(entries);
+                    check_parent(&path)?;
+                    remove_entry(&path, &fs::symlink_metadata(&path)?)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_entry(target: &Path, metadata: &fs::Metadata) -> Result<()> {
     #[cfg(windows)]
     let is_directory_link = {
         use std::os::windows::fs::MetadataExt;
@@ -69,7 +112,7 @@ pub(crate) fn delete_entry(base: &Path, target: &Path) -> Result<()> {
     } else if metadata.file_type().is_symlink() || !metadata.is_dir() {
         fs::remove_file(target)
     } else {
-        fs::remove_dir_all(target)
+        fs::remove_dir(target)
     };
     result.with_context(|| format!("Failed to delete '{}'", target.display()))
 }
@@ -101,13 +144,28 @@ pub(crate) fn validate_tree(base: &Path, nodes: &[Node]) -> Result<()> {
 }
 
 pub(crate) fn apply_tree(base: &Path, nodes: &[Node], dry_run: bool) -> Result<()> {
+    apply_tree_cancellable(base, nodes, dry_run, &AtomicBool::new(false))
+}
+
+pub(crate) fn apply_tree_cancellable(
+    base: &Path,
+    nodes: &[Node],
+    dry_run: bool,
+    cancelled: &AtomicBool,
+) -> Result<()> {
     for node in nodes {
-        create_node(base, node, dry_run)?;
+        create_node(base, node, dry_run, cancelled)?;
     }
     Ok(())
 }
 
-fn create_node(current_dir: &Path, node: &Node, dry_run: bool) -> Result<()> {
+fn create_node(
+    current_dir: &Path,
+    node: &Node,
+    dry_run: bool,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    check_cancel(cancelled)?;
     match node {
         Node::File(name) => {
             let target = safe_join(current_dir, name)?;
@@ -136,9 +194,16 @@ fn create_node(current_dir: &Path, node: &Node, dry_run: bool) -> Result<()> {
                 })?;
             }
             for child in children {
-                create_node(&target_dir, child, dry_run)?;
+                create_node(&target_dir, child, dry_run, cancelled)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn check_cancel(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        bail!("Operation cancelled; partial changes are preserved");
     }
     Ok(())
 }

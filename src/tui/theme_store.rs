@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use super::{theme::IconTheme, vsix};
 
 const SELECTION: &str = ".selected-theme.json";
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -175,37 +174,14 @@ impl ThemeStore {
     pub fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
+}
 
-    pub fn save_selection(&self, id: &ThemeId) -> Result<()> {
-        if let ThemeId::Vsix { archive, theme_id } = id {
-            validate_name(archive)?;
-            ensure!(!theme_id.is_empty(), "Empty theme identifier");
-        }
-        let json = serde_json::to_vec(id)?;
-        let (temporary, mut file) = loop {
-            let path = self.directory.join(format!(
-                ".selection-{}-{}.tmp",
-                std::process::id(),
-                TEMP_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => break (path, file),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("Cannot create temporary theme selection"),
-            }
-        };
-        let result = (|| -> Result<()> {
-            file.write_all(&json)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, self.directory.join(SELECTION))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.context("Cannot save theme selection")
+pub(super) fn save_selection(directory: &Path, id: &ThemeId) -> Result<()> {
+    if let ThemeId::Vsix { archive, theme_id } = id {
+        validate_name(archive)?;
+        ensure!(!theme_id.is_empty(), "Empty theme identifier");
     }
+    crate::settings::save(directory, SELECTION, id).context("Cannot save theme selection")
 }
 
 impl Drop for ThemeStore {

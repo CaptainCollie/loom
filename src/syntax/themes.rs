@@ -54,28 +54,7 @@ pub(crate) fn read_selection(directory: &Path) -> Result<Selection> {
 }
 
 pub(crate) fn save_selection(directory: &Path, selection: &Selection) -> Result<()> {
-    use std::io::Write;
-    static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temporary = directory.join(format!(
-        ".syntax-selection-{}-{}.tmp",
-        std::process::id(),
-        ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(selection)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, directory.join(".selected-syntax-theme.json"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    crate::settings::save(directory, ".selected-syntax-theme.json", selection)
 }
 
 pub(crate) fn entries(directory: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {

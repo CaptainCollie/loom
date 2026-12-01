@@ -4,8 +4,9 @@ use tokio::task::{JoinError, JoinHandle};
 
 use super::{App, Mode};
 use crate::{
+    file_metadata::FileVersion,
     git::diff::{ComparisonMode, ReaderTarget},
-    viewer::{ContentVersion, FileVersion},
+    viewer::ContentVersion,
 };
 
 #[derive(Debug)]
@@ -74,17 +75,8 @@ impl App {
         let input = path.clone();
         let task = tokio::task::spawn_blocking(move || {
             let metadata = fs::symlink_metadata(input)?;
-            if !metadata.is_file() {
+            if !crate::file_metadata::regular(&metadata) {
                 return Err(std::io::Error::other("Only regular files can be viewed"));
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & 0x400 != 0 {
-                    return Err(std::io::Error::other(
-                        "Links and reparse points cannot be viewed",
-                    ));
-                }
             }
             Ok(FileVersion::from_metadata(&metadata))
         });
@@ -114,9 +106,7 @@ impl App {
         {
             if reader.viewer.invalidated {
                 let Some(session) = self.reader_session.checked_add(1) else {
-                    reader
-                        .viewer
-                        .invalidate("Reader session counter exhausted".into());
+                    reader.invalidate_content("Reader session counter exhausted".into());
                     return;
                 };
                 reader.clear_snapshot_content();
@@ -125,8 +115,7 @@ impl App {
                     self.reader_session = session;
                     reader.comparison = None;
                     reader.open_deletion = false;
-                    reader.diff_watch = super::file_diff::DiffWatch::default();
-                    reader.diff = super::file_diff::DiffState::Waiting;
+                    reader.reset_diff();
                     self.diff_jobs.cancel();
                     self.diff_probes.cancel();
                 }
@@ -150,8 +139,7 @@ impl App {
             }
             Err(error) => {
                 reader
-                    .viewer
-                    .invalidate(format!("{error}. Waiting for file to become available."));
+                    .invalidate_content(format!("{error}. Waiting for file to become available."));
                 reader.comparison = None;
                 self.diff_jobs.cancel();
                 self.diff_probes.cancel();
@@ -165,25 +153,16 @@ impl App {
         self.diff_jobs.cancel();
         self.diff_probes.cancel();
         let Some(session) = self.reader_session.checked_add(1) else {
-            reader
-                .viewer
-                .invalidate("Reader session counter exhausted".into());
+            reader.invalidate_content("Reader session counter exhausted".into());
             return;
         };
-        match reader.viewer.reopen() {
+        match reader.resume_working(session) {
             Ok(()) => {
-                reader.target = ReaderTarget::File;
-                reader.comparison_mode = ComparisonMode::WorkingTree;
-                reader.pending_staged = None;
-                reader.open_deletion = false;
                 self.reader_session = session;
-                reader.session = session;
-                reader.diff_watch = super::file_diff::DiffWatch::default();
-                reader.diff = super::file_diff::DiffState::Waiting;
             }
-            Err(error) => reader
-                .viewer
-                .invalidate(format!("{error}. Waiting for file to become available.")),
+            Err(error) => {
+                reader.invalidate_content(format!("{error}. Waiting for file to become available."))
+            }
         }
     }
 }

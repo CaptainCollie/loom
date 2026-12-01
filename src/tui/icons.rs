@@ -5,7 +5,7 @@ use ratatui::style::Color;
 
 use super::{folder_icons, theme::IconTheme};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Icon {
     pub(super) glyph: char,
     pub(super) color: Color,

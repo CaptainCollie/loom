@@ -7,7 +7,7 @@ mod lines;
 pub(crate) use basis::{DiffBasis, read_diff_basis};
 
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
@@ -20,7 +20,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use gix::index::entry::Mode;
 
-use crate::viewer::{ContentVersion, FileVersion};
+use crate::{
+    file_metadata::{FileVersion, regular as regular_file},
+    viewer::ContentVersion,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ComparisonMode {
@@ -440,20 +443,6 @@ fn missing_file(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
-}
-
-fn regular_file(metadata: &Metadata) -> bool {
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 fn verify_file(file: &File, path: &Path, version: FileVersion) -> Result<()> {

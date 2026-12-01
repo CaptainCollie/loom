@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use super::FileVersion;
+use crate::file_metadata::FileVersion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentVersion {

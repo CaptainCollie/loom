@@ -1,125 +1,175 @@
-use crate::git::GitSummary;
-use crate::tui::icons::{Icon, icon_for};
-
 use super::App;
+use crate::{
+    git::{GitSnapshot, GitSummary},
+    tui::{
+        icons::{Icon, icon_for},
+        sizes::Hint,
+        theme::IconTheme,
+    },
+};
+use ratatui::widgets::ListState;
 use std::{
-    io,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 mod source;
-use source::{EntryOrigin, TreeSource};
-#[derive(Debug)]
+mod worker;
+use source::EntryOrigin;
+pub(super) use worker::Completion;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TreeEntry {
-    pub(super) origin: EntryOrigin,
-    pub(super) path: PathBuf,
-    pub(super) prefix: String,
-    pub(super) icon: Icon,
-    pub(super) name: String,
-    pub(super) is_dir: bool,
-    pub(super) git_summary: GitSummary,
+    pub size_hint: Hint,
+    pub origin: EntryOrigin,
+    pub path: PathBuf,
+    pub prefix: String,
+    pub icon: Icon,
+    pub name: String,
+    pub is_dir: bool,
+    pub git_summary: GitSummary,
+}
+
+#[derive(Debug)]
+pub(super) struct TreeState {
+    pub expanded: Arc<HashSet<PathBuf>>,
+    committed: Arc<HashSet<PathBuf>>,
+    pub visible: Arc<[TreeEntry]>,
+    pub list_state: ListState,
+    index: HashMap<PathBuf, usize>,
+    git: Option<Arc<GitSnapshot>>,
+    generation: u64,
+    jobs: worker::Jobs,
+}
+
+impl TreeState {
+    pub(super) fn retire(&mut self, value: impl Send + 'static) {
+        self.jobs.retire(value);
+    }
+    pub fn new(base: &Path, theme: &IconTheme) -> Self {
+        let expanded = Arc::new(HashSet::from([base.to_owned()]));
+        let visible = vec![TreeEntry {
+            size_hint: Hint::Directory,
+            origin: EntryOrigin::Filesystem,
+            path: base.to_owned(),
+            prefix: String::new(),
+            icon: icon_for(base, true, true, true, theme),
+            name: ".".into(),
+            is_dir: true,
+            git_summary: GitSummary::default(),
+        }]
+        .into();
+        Self {
+            expanded: Arc::clone(&expanded),
+            committed: expanded,
+            visible,
+            list_state: ListState::default().with_selected(Some(0)),
+            index: HashMap::from([(base.to_owned(), 0)]),
+            git: None,
+            generation: 0,
+            jobs: worker::Jobs::default(),
+        }
+    }
+    pub fn lookup(&self, path: &Path) -> Option<usize> {
+        let key = self
+            .git
+            .as_ref()
+            .map(|git| git.path_key(path))
+            .unwrap_or(std::borrow::Cow::Borrowed(path));
+        self.index.get(key.as_ref()).copied()
+    }
+    pub async fn next(&mut self) -> Completion {
+        self.jobs.next().await
+    }
+    pub fn cancel(&mut self) {
+        self.jobs.cancel();
+    }
+    pub async fn shutdown(&mut self) -> Result<(), tokio::task::JoinError> {
+        self.jobs.shutdown().await
+    }
 }
 
 impl App {
-    pub(super) fn rebuild_visible(&mut self) -> io::Result<()> {
-        let selected_path = self.selected_entry().map(|entry| entry.path.clone());
-
-        let icon = icon_for(
-            &self.base_dir,
-            true,
-            self.expanded.contains(&self.base_dir),
-            true,
-            &self.icon_theme,
-        );
-        let mut visible = vec![TreeEntry {
-            origin: EntryOrigin::Filesystem,
-            path: self.base_dir.clone(),
-            prefix: String::new(),
-            icon,
-            name: ".".to_owned(),
-            is_dir: true,
-            git_summary: self.git_summary_for(&self.base_dir, true),
-        }];
-
-        if self.expanded.contains(&self.base_dir) {
-            let source = TreeSource::new(&self.base_dir, self.git_snapshot.as_ref())?;
-            self.scan_dir(&self.base_dir, "", &mut visible, &source)?;
+    pub(super) fn rebuild_visible(&mut self) {
+        self.tree.generation = self.tree.generation.wrapping_add(1);
+        self.request_tree();
+    }
+    fn request_tree(&mut self) {
+        if self.exit {
+            return;
         }
-        let mut selected = selected_path.as_deref();
-        let index = loop {
-            match selected {
-                Some(path) => {
-                    if let Some(index) = visible
-                        .iter()
-                        .position(|entry| self.same_tree_path(&entry.path, path))
-                    {
-                        break index;
-                    }
-                    selected = path.parent();
-                }
-                None => break 0,
-            }
-        };
-        self.visible = visible;
-        self.list_state.select(Some(index));
-        Ok(())
+        self.tree.jobs.request(worker::Request {
+            base: self.base_dir.clone(),
+            expanded: Arc::clone(&self.tree.expanded),
+            git: self.git_snapshot.clone(),
+            theme: Arc::clone(&self.icon_theme),
+            previous: Arc::clone(&self.tree.visible),
+            generation: self.tree.generation,
+        });
     }
-
-    fn scan_dir(
-        &self,
-        dir: &Path,
-        prefix: &str,
-        visible: &mut Vec<TreeEntry>,
-        source: &TreeSource<'_>,
-    ) -> io::Result<()> {
-        let entries = source.entries(dir)?;
-
-        let count = entries.len();
-        for (idx, entry) in entries.into_iter().enumerate() {
-            let path = entry.path;
-            let is_dir = entry.is_dir;
-            let is_last = idx == count - 1;
-            let is_expanded = self.expanded.contains(&path);
-
-            let icon = icon_for(&path, is_dir, is_expanded, false, &self.icon_theme);
-            let branch = if is_last { "└── " } else { "├── " };
-            visible.push(TreeEntry {
-                origin: entry.origin,
-                path: path.clone(),
-                prefix: format!("{prefix}{branch}"),
-                icon,
-                name: entry.name.to_string_lossy().into_owned(),
-                is_dir,
-                git_summary: self.git_summary_for(&path, is_dir),
-            });
-
-            if is_dir && is_expanded {
-                let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
-                self.scan_dir(&path, &next_prefix, visible, source)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn selected_entry(&self) -> Option<&TreeEntry> {
-        self.list_state
-            .selected()
-            .and_then(|index| self.visible.get(index))
-    }
-
     pub(super) fn refresh_tree(&mut self) {
-        self.refresh_error = self.rebuild_visible().err().map(|error| error.to_string());
+        if !self.tree.jobs.busy() {
+            self.request_tree();
+        }
     }
-
-    fn git_summary_for(&self, path: &Path, is_dir: bool) -> GitSummary {
-        self.git_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.summary_for(path, is_dir))
-            .unwrap_or_default()
+    pub(super) fn apply_tree_snapshot(&mut self, completion: Completion) -> bool {
+        let previous_selection = self.tree.list_state.selected();
+        let previous_error = self.refresh_error.clone();
+        let mut changed = false;
+        if self.exit || completion.request.generation != self.tree.generation {
+            self.tree.retire(completion);
+            return false;
+        }
+        let request = completion.request;
+        let result = completion
+            .result
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        match result {
+            Ok(snapshot) => {
+                let current = self.selected_entry().map(|entry| entry.path.clone());
+                let committed =
+                    std::mem::replace(&mut self.tree.committed, Arc::clone(&request.expanded));
+                self.tree.retire(committed);
+                self.refresh_error = None;
+                if let Some(snapshot) = snapshot {
+                    changed = true;
+                    let entries = std::mem::replace(&mut self.tree.visible, snapshot.entries);
+                    let index = std::mem::replace(&mut self.tree.index, snapshot.index);
+                    let git = std::mem::replace(&mut self.tree.git, request.git.clone());
+                    self.tree.retire((entries, index, git));
+                }
+                let requested = self.selection_after_refresh.take().or(current);
+                let mut selected = requested.as_deref();
+                let index = loop {
+                    match selected {
+                        Some(path) => {
+                            if let Some(index) = self.tree.lookup(path) {
+                                break index;
+                            }
+                            selected = path.parent();
+                        }
+                        None => break 0,
+                    }
+                };
+                self.tree.list_state.select(Some(index));
+            }
+            Err(error) => {
+                let expanded =
+                    std::mem::replace(&mut self.tree.expanded, Arc::clone(&self.tree.committed));
+                self.tree.retire(expanded);
+                self.refresh_error = Some(error);
+            }
+        }
+        self.tree.retire(request);
+        changed
+            || previous_selection != self.tree.list_state.selected()
+            || previous_error != self.refresh_error
     }
-
-    fn same_tree_path(&self, left: &Path, right: &Path) -> bool {
-        self.git_snapshot
-            .as_ref()
-            .map_or(left == right, |snapshot| snapshot.same_path(left, right))
+    pub(super) fn selected_entry(&self) -> Option<&TreeEntry> {
+        self.tree
+            .list_state
+            .selected()
+            .and_then(|index| self.tree.visible.get(index))
     }
 }

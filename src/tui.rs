@@ -1,9 +1,12 @@
 mod file_diff;
+mod file_ops;
 mod file_refresh;
 mod folder_icons;
 mod icons;
 mod input;
+mod preferences;
 mod reader;
+mod sizes;
 mod svg_color;
 mod syntax_picker;
 mod theme;
@@ -12,46 +15,46 @@ mod theme_store;
 mod tree;
 mod ui;
 mod vsix;
-use std::{collections::HashSet, io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures_util::StreamExt;
-use ratatui::{DefaultTerminal, layout::Rect, widgets::ListState};
+use ratatui::{DefaultTerminal, layout::Rect};
 use tokio::{
     select,
     time::{MissedTickBehavior, interval},
 };
 
-use crate::create_structure;
-use crate::files::{create_directory, create_file, delete_entry};
 use crate::git::{GitScan, GitSnapshot};
 use input::TextInput;
 use theme::IconTheme;
 use theme_store::{ThemeId, ThemeStartup, ThemeStore};
-use tree::TreeEntry;
+use tree::TreeState;
 
 #[derive(Debug)]
 pub(crate) struct App {
     base_dir: PathBuf,
-    expanded: HashSet<PathBuf>,
-    visible: Vec<TreeEntry>,
-    list_state: ListState,
+    tree: TreeState,
+    file_ops: file_ops::FileOps,
+    selection_after_refresh: Option<PathBuf>,
     mode: Mode,
     exit: bool,
     error: Option<String>,
     refresh_error: Option<String>,
     theme_store: ThemeStore,
-    icon_theme: IconTheme,
+    icon_theme: Arc<IconTheme>,
     selected_theme: Option<ThemeId>,
+    preferences: preferences::Preferences,
     syntax_catalog: Option<syntax_picker::Catalog>,
     git_scan: Option<GitScan>,
-    git_snapshot: Option<GitSnapshot>,
+    git_snapshot: Option<Arc<GitSnapshot>>,
     git_error: Option<String>,
     git_refresh_pending: bool,
     diff_jobs: file_diff::DiffJobs,
     diff_probes: file_diff::ProbeJobs,
     file_refresh: file_refresh::FileRefresh,
     reader_session: u64,
+    sizes: sizes::Sizes,
 }
 
 #[derive(Debug)]
@@ -65,7 +68,6 @@ enum Mode {
     ConfirmDelete {
         path: PathBuf,
         is_dir: bool,
-        index: usize,
         confirm: bool,
     },
     Read(Box<reader::Reader>),
@@ -88,18 +90,21 @@ impl App {
     }
 
     fn with_themes(base_dir: PathBuf, themes: ThemeStartup) -> io::Result<Self> {
+        let icon_theme = Arc::new(themes.theme);
+        let tree = TreeState::new(&base_dir, &icon_theme);
         let mut app = Self {
-            expanded: HashSet::from([base_dir.clone()]),
+            tree,
+            file_ops: file_ops::FileOps::default(),
+            selection_after_refresh: None,
             base_dir,
-            visible: Vec::new(),
-            list_state: ListState::default(),
             mode: Mode::Navigation,
             exit: false,
             error: themes.warning,
             refresh_error: None,
             theme_store: themes.store,
-            icon_theme: themes.theme,
+            icon_theme,
             selected_theme: themes.selected,
+            preferences: preferences::Preferences::default(),
             syntax_catalog: None,
             git_scan: None,
             git_snapshot: None,
@@ -109,8 +114,9 @@ impl App {
             diff_probes: file_diff::ProbeJobs::default(),
             file_refresh: file_refresh::FileRefresh::default(),
             reader_session: 0,
+            sizes: sizes::Sizes::default(),
         };
-        app.rebuild_visible()?;
+        app.rebuild_visible();
         Ok(app)
     }
 
@@ -123,13 +129,23 @@ impl App {
 
         let mut events = EventStream::new();
         self.request_git_refresh();
+        self.sync_sizes();
 
         terminal.draw(|frame| self.draw(frame))?;
+        let mut last_size = self.sizes.display();
+        let mut last_progress = None;
+        let mut pending_draw = false;
+        let mut last_draw = std::time::Instant::now();
         while !self.exit {
+            let mut dirty = false;
+            let mut input = false;
+            let importing = self.sizes.import_pending();
             select! {
                 event = events.next() => {
                     match event {
                         Some(Ok(event)) => {
+                            dirty = true;
+                            input = true;
                             if let Some(key) = event.as_key_press_event() {
                                 let (width, height) =
                                     crossterm::terminal::size()?;
@@ -145,8 +161,8 @@ impl App {
                     }
                 }
                 _ = bg_interval.tick() => {
-                    self.poll_reader();
-                    self.poll_themes();
+                    dirty |= self.poll_reader();
+                    dirty |= self.poll_themes();
                 }
                 _ = tree_interval.tick() => {
                     self.request_file_refresh();
@@ -162,14 +178,17 @@ impl App {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let previous_error = self.git_error.clone();
                     self.git_scan = None;
                     if std::mem::take(&mut self.git_refresh_pending) {
                         // A local action invalidated this scan; keep the last applied snapshot.
+                        self.tree.retire(result);
                         self.request_git_refresh();
                     } else {
+                        let previous = self.git_snapshot.take();
                         match result {
                             Ok(Ok(snapshot)) => {
-                                self.git_snapshot = snapshot;
+                                self.git_snapshot = snapshot.map(Arc::new);
                                 self.git_error = None;
                             }
                             Ok(Err(error)) => {
@@ -181,23 +200,62 @@ impl App {
                                 self.git_error = Some(format!("Git task failed: {error}"));
                             }
                         }
+                        self.tree.retire(previous);
                         self.refresh_tree();
                     }
+                    dirty |= previous_error != self.git_error;
                 }
                 completion = self.diff_jobs.next() => {
+                    dirty = true;
                     self.apply_reader_diff(completion);
                 }
                 completion = self.diff_probes.next() => {
+                    dirty = true;
                     self.apply_reader_probe(completion);
                 }
                 completion = self.file_refresh.next() => {
+                    dirty = true;
                     self.apply_file_refresh(completion);
+                }
+                completion = self.tree.next() => {
+                    dirty |= self.apply_tree_snapshot(completion);
+                }
+                completion = self.file_ops.next() => {
+                    dirty = true;
+                    self.apply_file_operation(completion);
+                }
+                completion = self.preferences.next() => {
+                    dirty = true;
+                    self.apply_preference_save(completion);
+                }
+                completion = self.sizes.next() => {
+                    dirty = true;
+                    self.sizes.apply(completion);
+                }
+                _ = tokio::task::yield_now(), if importing => {
+                    self.sizes.apply_import_chunk();
                 }
             };
 
             self.sync_reader_diff();
-            if !self.exit {
+            self.sync_sizes();
+            let size = self.sizes.display();
+            dirty |= size != last_size;
+            last_size = size;
+            let progress = match &self.mode {
+                Mode::Read(reader) if reader.viewer.busy => Some(reader.viewer.progress()),
+                _ => None,
+            };
+            dirty |= progress != last_progress;
+            last_progress = progress;
+            pending_draw |= dirty;
+            if !self.exit
+                && pending_draw
+                && (input || last_draw.elapsed() >= Duration::from_millis(50))
+            {
                 terminal.draw(|frame| self.draw(frame))?;
+                pending_draw = false;
+                last_draw = std::time::Instant::now();
             }
         }
         Ok(())
@@ -220,11 +278,12 @@ impl App {
         }
     }
 
-    pub(crate) async fn shutdown_background(&mut self) -> Result<(), tokio::task::JoinError> {
+    pub(crate) async fn shutdown_background(&mut self) -> anyhow::Result<()> {
         self.git_refresh_pending = false;
-        self.diff_jobs.cancel();
-        self.diff_probes.cancel();
-        self.file_refresh.cancel();
+        self.cancel_reader_jobs();
+        self.sizes.cancel();
+        self.tree.cancel();
+        self.file_ops.cancel();
         let git_result = if let Some(mut scan) = self.git_scan.take() {
             scan.cancel();
             // Cancellation deliberately discards the scan result, but task panics are reported.
@@ -235,13 +294,25 @@ impl App {
         let diff_result = self.diff_jobs.shutdown().await;
         let probe_result = self.diff_probes.shutdown().await;
         let file_result = self.file_refresh.shutdown().await;
+        let size_result = self.sizes.shutdown().await;
+        let tree_result = self.tree.shutdown().await;
+        let operation_result = self.file_ops.shutdown().await;
+        let preferences_result = self.preferences.shutdown().await;
         git_result
             .and(diff_result)
             .and(probe_result)
             .and(file_result)
+            .and(size_result)
+            .and(tree_result)
+            .and(operation_result)?;
+        preferences_result
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent, screen: Rect) {
+        if key_event.code == KeyCode::Esc && self.file_ops.busy() {
+            self.file_ops.cancel();
+            return;
+        }
         if matches!(key_event.code, KeyCode::Char('c' | 'C'))
             && key_event.modifiers.contains(KeyModifiers::CONTROL)
             && !key_event.modifiers.contains(KeyModifiers::ALT)
@@ -316,6 +387,17 @@ impl App {
 
     fn handle_navigation_key(&mut self, key_event: KeyEvent) {
         match key_event.code {
+            KeyCode::Char('r') => {
+                self.sync_sizes();
+                self.sizes.request_full();
+            }
+            KeyCode::Esc => {
+                if self.file_ops.busy() {
+                    self.file_ops.cancel();
+                } else {
+                    self.sizes.cancel_count();
+                }
+            }
             KeyCode::Char('q') | KeyCode::Char('Q') => self.exit(),
             KeyCode::Backspace => self.begin_deletion(),
             KeyCode::Char('f') => self.begin_creation(CreateKind::File),
@@ -326,15 +408,12 @@ impl App {
                 if let Some((path, is_dir)) =
                     self.selected_entry().map(|e| (e.path.clone(), e.is_dir))
                 {
-                    if is_dir && self.expanded.remove(&path) {
-                        if let Err(error) = self.rebuild_visible() {
-                            self.expanded.insert(path);
-                            self.error = Some(error.to_string());
-                        }
+                    if is_dir && Arc::make_mut(&mut self.tree.expanded).remove(&path) {
+                        self.rebuild_visible();
                     } else if let Some(parent) = path.parent()
-                        && let Some(parent_idx) = self.visible.iter().position(|e| e.path == parent)
+                        && let Some(parent_idx) = self.tree.lookup(parent)
                     {
-                        self.list_state.select(Some(parent_idx));
+                        self.tree.list_state.select(Some(parent_idx));
                     }
                 }
             }
@@ -342,33 +421,32 @@ impl App {
                 if let Some((path, true)) =
                     self.selected_entry().map(|e| (e.path.clone(), e.is_dir))
                 {
-                    if self.expanded.insert(path.clone()) {
-                        if let Err(error) = self.rebuild_visible() {
-                            self.expanded.remove(&path);
-                            self.error = Some(error.to_string());
-                        }
-                    } else if let Some(index) = self.list_state.selected()
+                    if Arc::make_mut(&mut self.tree.expanded).insert(path.clone()) {
+                        self.rebuild_visible();
+                    } else if let Some(index) = self.tree.list_state.selected()
                         && self
+                            .tree
                             .visible
                             .get(index + 1)
                             .is_some_and(|entry| entry.path.parent() == Some(path.as_path()))
                     {
-                        self.list_state.select(Some(index + 1));
+                        self.tree.list_state.select(Some(index + 1));
                     }
                 }
             }
             KeyCode::Down => {
-                if !self.visible.is_empty() {
+                if !self.tree.visible.is_empty() {
                     let next = self
+                        .tree
                         .list_state
                         .selected()
                         .map_or(0, |index| index.saturating_add(1))
-                        .min(self.visible.len() - 1);
-                    self.list_state.select(Some(next));
+                        .min(self.tree.visible.len() - 1);
+                    self.tree.list_state.select(Some(next));
                 }
             }
             KeyCode::Up => {
-                self.list_state.select_previous();
+                self.tree.list_state.select_previous();
             }
             KeyCode::Enter => self.open_reader(),
             _ => {}
@@ -376,6 +454,10 @@ impl App {
     }
 
     fn begin_creation(&mut self, kind: CreateKind) {
+        if self.file_ops.busy() {
+            self.error = Some("A file operation is already running; Esc cancels it".into());
+            return;
+        }
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -390,6 +472,7 @@ impl App {
         };
         if let Some(directory) = directory {
             if self
+                .tree
                 .visible
                 .iter()
                 .any(|entry| entry.origin.is_virtual() && entry.path == directory)
@@ -408,6 +491,10 @@ impl App {
     }
 
     fn begin_deletion(&mut self) {
+        if self.file_ops.busy() {
+            self.error = Some("A file operation is already running; Esc cancels it".into());
+            return;
+        }
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -422,7 +509,6 @@ impl App {
         self.mode = Mode::ConfirmDelete {
             path: entry.path.clone(),
             is_dir: entry.is_dir,
-            index: self.list_state.selected().unwrap_or(0),
             confirm: false,
         };
         self.error = None;
@@ -478,89 +564,31 @@ impl App {
         else {
             return;
         };
-        let kind = *kind;
-        let directory = directory.clone();
-        let name = input.text();
-        let result = match kind {
-            CreateKind::File => create_file(&directory, name),
-            CreateKind::Directory => create_directory(&directory, name),
-            CreateKind::Structure => {
-                if name.trim().is_empty() {
-                    Err(anyhow::anyhow!("Structure pattern must not be empty"))
-                } else {
-                    create_structure(&directory, name, false).map(|()| directory.clone())
-                }
-            }
+        let operation = file_ops::Operation::Create {
+            directory: directory.clone(),
+            name: input.text().to_owned(),
+            kind: *kind,
         };
-        if result.is_ok() || matches!(kind, CreateKind::Structure) {
-            self.require_git_refresh();
-        }
-        match result {
-            Ok(path) => {
-                self.mode = Mode::Navigation;
-                self.error = None;
-                self.expanded.insert(directory);
-                match self.rebuild_visible() {
-                    Ok(()) => {
-                        let index = self.visible.iter().position(|entry| entry.path == path);
-                        if let Some(index) = index {
-                            self.list_state.select(Some(index));
-                        }
-                    }
-                    Err(error) => {
-                        self.error =
-                            Some(format!("Entry created, but tree refresh failed: {error}"));
-                    }
-                }
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if matches!(kind, CreateKind::Structure) {
-                    // A filesystem error may leave part of the structure created.
-                    if let Err(refresh_error) = self.rebuild_visible() {
-                        self.error =
-                            Some(format!("{message}; tree refresh failed: {refresh_error}"));
-                    } else {
-                        self.error = Some(message);
-                    }
-                } else {
-                    self.error = Some(message);
-                }
-            }
-        }
+        self.start_file_operation(operation);
     }
 
     fn confirm_deletion(&mut self) {
-        let Mode::ConfirmDelete { path, index, .. } = &self.mode else {
+        let Mode::ConfirmDelete { path, .. } = &self.mode else {
             return;
         };
-        let path = path.clone();
-        let index = *index;
-        let result = delete_entry(&self.base_dir, &path);
-        self.require_git_refresh();
-        let deleted = result.is_ok();
-        self.error = result.err().map(|error| format!("{error:#}"));
-        if deleted {
-            self.expanded.retain(|entry| !entry.starts_with(&path));
-        }
-        self.mode = Mode::Navigation;
-        match self.rebuild_visible() {
-            Ok(()) if deleted => {
-                self.list_state
-                    .select(Some(index.min(self.visible.len() - 1)));
-            }
-            Ok(()) => {}
-            Err(error) => {
-                let refresh_error = format!("Tree refresh failed: {error}");
-                self.error = Some(match self.error.take() {
-                    Some(message) => format!("{message}; {refresh_error}"),
-                    None => refresh_error,
-                });
-            }
-        }
+        self.start_file_operation(file_ops::Operation::Delete { path: path.clone() });
+    }
+
+    pub(super) fn cancel_reader_jobs(&mut self) {
+        self.file_refresh.cancel();
+        self.diff_jobs.cancel();
+        self.diff_probes.cancel();
     }
 
     fn exit(&mut self) {
+        self.tree.cancel();
+        self.file_ops.cancel();
+        self.sizes.cancel();
         self.file_refresh.cancel();
         self.diff_jobs.cancel();
         self.diff_probes.cancel();

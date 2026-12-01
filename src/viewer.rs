@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(crate) use input::{ContentVersion, Snapshot};
-pub(crate) use source::{FileVersion, Page, View};
+pub(crate) use source::{Page, View};
 use worker::{Client, Command};
 
 #[derive(Debug)]
@@ -60,37 +60,39 @@ impl Viewer {
     }
 
     pub fn view(&self) -> View {
-        let mut view = self.page.as_ref().map_or(
-            self.pending_view.clone().unwrap_or(View {
+        let mut view = self
+            .pending_view
+            .clone()
+            .or_else(|| self.page.as_ref().map(|page| page.view.clone()))
+            .unwrap_or(View {
                 selected: 1,
                 top: 1,
                 left: 0,
                 height: self.viewport.0,
                 width: self.viewport.1,
                 hit: None,
-            }),
-            |page| page.view.clone(),
-        );
+            });
         view.height = self.viewport.0.max(1);
         view.width = self.viewport.1.max(1);
         view
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         if let Some(response) = self.client.poll() {
             if response.id != self.request_id {
-                return;
+                return false;
             }
+            changed = true;
             self.busy = false;
             match response.result {
-                Ok(Some(page)) => {
+                Ok(page) => {
+                    self.busy = !page.complete;
                     self.message = page.notice.clone();
+                    if page.complete {
+                        self.pending_view = None;
+                    }
                     self.page = Some(page);
-                    self.pending_view = None;
-                    self.request_syntax();
-                }
-                Ok(None) => {
-                    self.message = Some("No match before the file boundary".into());
                     self.request_syntax();
                 }
                 Err(error) => {
@@ -99,6 +101,7 @@ impl Viewer {
             }
         }
         if let Some(result) = self.syntax.poll() {
+            changed = true;
             match result {
                 Ok(page)
                     if self
@@ -113,6 +116,7 @@ impl Viewer {
                 Err(error) => self.syntax_message = Some(error),
             }
         }
+        changed
     }
 
     pub fn set_syntax_theme(&mut self, theme: Option<Arc<syntect::highlighting::Theme>>) {
@@ -122,6 +126,11 @@ impl Viewer {
     }
 
     fn request_syntax(&mut self) {
+        if self.page.as_ref().is_some_and(|page| !page.complete) {
+            self.syntax.cancel();
+            self.syntax_page = None;
+            return;
+        }
         if let (Some(page), Some(highlighted)) = (&self.page, &mut self.syntax_page)
             && Arc::ptr_eq(&page.rows, &highlighted.page.rows)
         {
@@ -147,6 +156,14 @@ impl Viewer {
     }
 
     pub fn load(&mut self, view: View) {
+        if self.invalidated {
+            return;
+        }
+        let mut view = view;
+        if let Some(total) = self.page.as_ref().and_then(|page| page.total) {
+            view.selected = view.selected.clamp(1, total.max(1));
+        }
+        self.pending_view = Some(view.clone());
         self.send(Command::Page(view));
     }
 
@@ -171,6 +188,7 @@ impl Viewer {
         self.client.cancel();
         self.syntax.cancel();
         self.busy = false;
+        self.pending_view = None;
         self.message = Some("Cancelled".into());
     }
 

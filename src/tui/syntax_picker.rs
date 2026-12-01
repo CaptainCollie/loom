@@ -105,14 +105,16 @@ impl App {
             catalog.scan();
         }
     }
-    pub(super) fn poll_syntax_catalog(&mut self) {
+    pub(super) fn poll_syntax_catalog(&mut self) -> bool {
+        let mut changed = false;
         let Some(catalog) = &mut self.syntax_catalog else {
-            return;
+            return false;
         };
         while let Ok((id, result)) = catalog.results.try_recv() {
             if id != catalog.generation.load(Ordering::Relaxed) {
                 continue;
             }
+            changed = true;
             let entries = match result {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -168,8 +170,10 @@ impl App {
             && !reader.viewer.busy
             && let Some(warning) = catalog.warning.take()
         {
+            changed = true;
             reader.viewer.message = Some(warning);
         }
+        changed
     }
     pub(super) fn begin_syntax_selection(&mut self) {
         self.ensure_syntax_catalog();
@@ -228,13 +232,8 @@ impl App {
                             catalog.theme = theme.clone();
                             catalog.selection = entry.selection.clone();
                             catalog.restoring = false;
-                            if let Err(error) =
-                                themes::save_selection(&catalog.directory, &catalog.selection)
-                            {
-                                reader.viewer.message = Some(format!(
-                                    "Theme applied but selection could not be saved: {error}"
-                                ));
-                            }
+                            self.preferences
+                                .save_syntax(catalog.directory.clone(), catalog.selection.clone());
                         }
                         reader.syntax_picker = None;
                     }

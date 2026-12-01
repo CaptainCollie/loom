@@ -367,8 +367,7 @@ impl App {
                                 Ok(mut viewer) => {
                                     viewer.syntax_theme = reader.viewer.syntax_theme.clone();
                                     viewer.restore(position.view, position.query);
-                                    reader.viewer.cancel();
-                                    reader.viewer = viewer;
+                                    reader.replace_viewer(viewer);
                                     reader.diff_watch.version = Some(expected_version);
                                 }
                                 Err(error) => {

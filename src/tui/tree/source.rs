@@ -4,11 +4,12 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::git::{GitSnapshot, diff::ComparisonMode};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum EntryOrigin {
     Filesystem,
     Git(ComparisonMode),
@@ -29,6 +30,7 @@ impl EntryOrigin {
 
 #[derive(Clone)]
 pub(super) struct DirectoryEntry {
+    pub size_hint: super::super::sizes::Hint,
     pub path: PathBuf,
     pub name: OsString,
     pub is_dir: bool,
@@ -42,7 +44,11 @@ pub(super) struct TreeSource<'a> {
 }
 
 impl<'a> TreeSource<'a> {
-    pub fn new(base: &Path, snapshot: Option<&'a GitSnapshot>) -> io::Result<Self> {
+    pub fn new(
+        base: &Path,
+        snapshot: Option<&'a GitSnapshot>,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
         let mut source = Self {
             snapshot,
             children: HashMap::new(),
@@ -53,6 +59,7 @@ impl<'a> TreeSource<'a> {
         };
         let mut missing = HashMap::new();
         for (path, mode) in snapshot.deleted_entries() {
+            check_cancel(cancelled)?;
             let Some(root) = path
                 .ancestors()
                 .find(|parent| snapshot.same_path(parent, base))
@@ -84,6 +91,7 @@ impl<'a> TreeSource<'a> {
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         slot.insert(DirectoryEntry {
+                            size_hint: super::super::sizes::Hint::Virtual,
                             path: current.clone(),
                             name: component.as_os_str().to_owned(),
                             is_dir,
@@ -116,20 +124,27 @@ impl<'a> TreeSource<'a> {
             .map_or(Cow::Borrowed(path), |snapshot| snapshot.path_key(path))
     }
 
-    pub fn entries(&self, directory: &Path) -> io::Result<Vec<DirectoryEntry>> {
+    pub fn entries(
+        &self,
+        directory: &Path,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Vec<DirectoryEntry>> {
         let key = self.key(directory);
         let mut entries = Vec::new();
         let mut present = HashSet::new();
         match fs::read_dir(directory) {
             Ok(found) => {
                 for entry in found {
+                    check_cancel(cancelled)?;
                     let entry = entry?;
                     let path = entry.path();
+                    let metadata = entry.metadata()?;
                     present.insert(self.key(&path).into_owned());
                     entries.push(DirectoryEntry {
+                        size_hint: super::super::sizes::Hint::from_metadata(&metadata),
                         path,
                         name: entry.file_name(),
-                        is_dir: entry.metadata()?.is_dir(),
+                        is_dir: metadata.is_dir(),
                         origin: EntryOrigin::Filesystem,
                     });
                 }
@@ -150,4 +165,14 @@ impl<'a> TreeSource<'a> {
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(entries)
     }
+}
+
+fn check_cancel(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Tree scan cancelled",
+        ));
+    }
+    Ok(())
 }

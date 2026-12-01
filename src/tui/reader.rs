@@ -6,7 +6,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Paragraph},
 };
-use unicode_width::UnicodeWidthStr;
+use std::sync::Arc;
 
 mod comparison;
 mod overview;
@@ -59,6 +59,31 @@ impl ReaderPosition {
 }
 
 impl Reader {
+    pub(super) fn replace_viewer(&mut self, mut viewer: Viewer) {
+        viewer.set_syntax_theme(self.viewer.syntax_theme.clone());
+        self.viewer.cancel();
+        self.viewer = viewer;
+        self.comparison = None;
+    }
+    pub(super) fn reset_diff(&mut self) {
+        self.comparison = None;
+        self.diff_watch = super::file_diff::DiffWatch::default();
+        self.diff = DiffState::Waiting;
+    }
+    pub(super) fn invalidate_content(&mut self, message: String) {
+        self.viewer.invalidate(message);
+        self.reset_diff();
+    }
+    pub(super) fn resume_working(&mut self, session: u64) -> std::io::Result<()> {
+        self.viewer.reopen()?;
+        self.target = ReaderTarget::File;
+        self.comparison_mode = ComparisonMode::WorkingTree;
+        self.pending_staged = None;
+        self.open_deletion = false;
+        self.session = session;
+        self.reset_diff();
+        Ok(())
+    }
     pub(super) fn clear_snapshot_content(&mut self) {
         if self.pending_staged.is_none() {
             self.pending_staged = Some(ReaderPosition::capture(&self.viewer));
@@ -82,8 +107,7 @@ impl Reader {
                     view.top = 1;
                     viewer.restore(view, position.query.clone());
                 }
-                self.viewer.cancel();
-                self.viewer = viewer;
+                self.replace_viewer(viewer);
             }
             Err(error) => self.viewer.invalidate(error.to_string()),
         }
@@ -201,8 +225,7 @@ impl App {
             view.top = 1;
         }
         viewer.restore(view, target.query);
-        reader.viewer.cancel();
-        reader.viewer = viewer;
+        reader.replace_viewer(viewer);
         reader.session = session;
         self.reader_session = session;
         reader.comparison_mode = if staged {
@@ -210,11 +233,8 @@ impl App {
         } else {
             ComparisonMode::WorkingTree
         };
-        reader.diff = DiffState::Waiting;
-        reader.diff_watch = super::file_diff::DiffWatch::default();
-        self.diff_jobs.cancel();
-        self.diff_probes.cancel();
-        self.file_refresh.cancel();
+        reader.reset_diff();
+        self.cancel_reader_jobs();
     }
 
     pub(super) fn open_reader(&mut self) {
@@ -223,10 +243,10 @@ impl App {
         };
         if entry.is_dir {
             let path = entry.path.clone();
-            if !self.expanded.remove(&path) {
-                self.expanded.insert(path);
+            if !Arc::make_mut(&mut self.tree.expanded).remove(&path) {
+                Arc::make_mut(&mut self.tree.expanded).insert(path);
             }
-            self.refresh_tree();
+            self.rebuild_visible();
             return;
         }
         let path = entry.path.clone();
@@ -279,16 +299,17 @@ impl App {
         }
     }
 
-    pub(super) fn poll_reader(&mut self) {
-        self.poll_syntax_catalog();
+    pub(super) fn poll_reader(&mut self) -> bool {
+        let mut changed = self.poll_syntax_catalog();
         let Mode::Read(reader) = &mut self.mode else {
-            return;
+            return changed;
         };
-        reader.viewer.poll();
+        changed |= reader.viewer.poll();
         if reader.open_deletion
             && let Some(diff) = reader.current_diff()
         {
             let has_changes = !diff.hunks.is_empty();
+            changed = true;
             reader.open_deletion = false;
             if has_changes {
                 reader.comparison = Some(comparison::Popup::new(0));
@@ -299,9 +320,11 @@ impl App {
             && !reader.viewer.invalidated
             && reader.viewer.viewport != reader.desired
         {
+            changed = true;
             reader.viewer.viewport = reader.desired;
             reader.viewer.load(reader.viewer.view());
         }
+        changed
     }
 
     pub(super) fn handle_read_key(&mut self, key: KeyEvent) {
@@ -401,7 +424,7 @@ impl App {
             self.toggle_reader_comparison();
             return;
         }
-        if reader.viewer.busy || reader.viewer.invalidated {
+        if reader.viewer.invalidated {
             return;
         }
         if reader.comparison_mode == ComparisonMode::Staged
@@ -468,7 +491,11 @@ impl App {
         let Mode::Read(reader) = &mut self.mode else {
             return;
         };
-        let view = reader.viewer.view();
+        let view = reader
+            .viewer
+            .page
+            .as_ref()
+            .map_or_else(|| reader.viewer.view(), |page| page.view.clone());
         let total = reader
             .viewer
             .page
@@ -635,19 +662,9 @@ impl App {
                 Prompt::Search(input) => ("Search: ", input),
             };
             let available = usize::from(prompt_area.width).saturating_sub(label.len());
-            let byte = input.byte_index();
-            let before = &input.text()[..byte];
-            let start = before
-                .char_indices()
-                .map(|(at, _)| at)
-                .chain(std::iter::once(byte))
-                .find(|at| before[*at..].width() < available)
-                .unwrap_or(byte);
-            frame.render_widget(
-                Paragraph::new(format!("{label}{}", &input.text()[start..])),
-                prompt_area,
-            );
-            let x = label.len() + before[start..].width();
+            let (visible, cursor) = input.visible(available);
+            frame.render_widget(Paragraph::new(format!("{label}{visible}")), prompt_area);
+            let x = label.len() + cursor;
             if prompt_area.height > 0 && x < usize::from(prompt_area.width) {
                 frame.set_cursor_position((prompt_area.x + x as u16, prompt_area.y));
             }

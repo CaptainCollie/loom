@@ -162,9 +162,27 @@ impl App {
         let highlight_symbol = "> ";
         let width =
             usize::from(block.inner(tree_area).width).saturating_sub(highlight_symbol.width());
+        let height = usize::from(block.inner(tree_area).height);
+        let selected = self
+            .tree
+            .list_state
+            .selected()
+            .unwrap_or(0)
+            .min(self.tree.visible.len().saturating_sub(1));
+        let mut top = self.tree.list_state.offset();
+        if selected < top {
+            top = selected;
+        } else if selected >= top.saturating_add(height.max(1)) {
+            top = selected.saturating_sub(height.saturating_sub(1));
+        }
+        top = top.min(self.tree.visible.len().saturating_sub(height));
+        *self.tree.list_state.offset_mut() = top;
         let items: Vec<ListItem> = self
+            .tree
             .visible
             .iter()
+            .skip(top)
+            .take(height)
             .map(|entry| ListItem::new(tree_line(entry, width)))
             .collect();
 
@@ -175,6 +193,15 @@ impl App {
             .or(self.git_error.as_ref())
         {
             block = block.title_bottom(Line::from(error.as_str()).red());
+        } else if self.file_ops.busy() {
+            block = block.title_bottom(
+                Line::from("Working… Esc cancels; partial changes are preserved").right_aligned(),
+            );
+        } else if matches!(self.mode, Mode::Navigation)
+            && let Some(size) = self.sizes.display()
+            && size.width().saturating_add(4) <= usize::from(tree_area.width)
+        {
+            block = block.title_bottom(Line::from(size).right_aligned());
         }
         let list = List::new(items)
             .block(block)
@@ -182,7 +209,9 @@ impl App {
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::default().bg(Color::White));
 
-        frame.render_stateful_widget(list, tree_area, &mut self.list_state);
+        let mut local = ratatui::widgets::ListState::default()
+            .with_selected(Some(selected.saturating_sub(top)));
+        frame.render_stateful_widget(list, tree_area, &mut local);
     }
 
     fn draw_create_input(&self, frame: &mut Frame, input_area: Rect) {
@@ -192,7 +221,6 @@ impl App {
             directory,
         } = &self.mode
         {
-            let name = input.text();
             let title = match kind {
                 CreateKind::File => " Create new file ",
                 CreateKind::Directory => " Create new dir ",
@@ -209,19 +237,8 @@ impl App {
                 directory_area,
             );
             if name_area.width > 0 && name_area.height > 0 {
-                let cursor_byte = input.byte_index();
-                let before_cursor = &name[..cursor_byte];
-                let max_cursor_x = usize::from(name_area.width - 1);
-                let mut start = 0;
-                for (index, _) in before_cursor.char_indices() {
-                    start = index;
-                    if before_cursor[start..].width() <= max_cursor_x {
-                        break;
-                    }
-                    start = cursor_byte;
-                }
-                let cursor_x = before_cursor[start..].width();
-                frame.render_widget(Paragraph::new(&name[start..]).blue(), name_area);
+                let (visible, cursor_x) = input.visible(usize::from(name_area.width));
+                frame.render_widget(Paragraph::new(visible).blue(), name_area);
                 frame
                     .set_cursor_position(Position::new(name_area.x + cursor_x as u16, name_area.y));
             }
@@ -272,6 +289,8 @@ impl App {
     fn key_hints(&self, width: u16) -> Vec<Line<'static>> {
         let actions: &[(&str, &str)] = match &self.mode {
             Mode::Navigation => &[
+                ("r", "full size"),
+                ("Esc", "cancel size"),
                 ("Up/Down", "move"),
                 ("Left/Right", "collapse/expand"),
                 ("f", "file"),

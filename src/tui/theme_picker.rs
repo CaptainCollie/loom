@@ -5,6 +5,7 @@ use ratatui::{
     style::{Color, Style},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
+use std::sync::Arc;
 
 use super::{App, Mode, theme_store::ThemeEntry};
 
@@ -35,7 +36,8 @@ impl App {
         });
     }
 
-    pub(super) fn poll_themes(&mut self) {
+    pub(super) fn poll_themes(&mut self) -> bool {
+        let mut changed = false;
         while let Some(result) = self.theme_store.poll() {
             let Mode::ThemePicker(picker) = &mut self.mode else {
                 continue;
@@ -43,6 +45,7 @@ impl App {
             if result.generation != picker.generation {
                 continue;
             }
+            changed = true;
             picker.loading = false;
             match result.entries {
                 Ok(entries) => {
@@ -56,6 +59,7 @@ impl App {
                 Err(error) => picker.message = Some(error),
             }
         }
+        changed
     }
 
     pub(super) fn handle_theme_key(&mut self, key: KeyEvent) {
@@ -96,7 +100,7 @@ impl App {
             return;
         };
         let theme = match &entry.theme {
-            Ok(theme) => theme.as_ref().clone(),
+            Ok(theme) => Arc::clone(theme),
             Err(error) => {
                 picker.message = Some(error.clone());
                 return;
@@ -104,26 +108,13 @@ impl App {
         };
         let id = entry.id.clone();
         let warning = theme.warning.clone();
-        let previous = std::mem::replace(&mut self.icon_theme, theme);
-        if let Err(error) = self.rebuild_visible() {
-            self.icon_theme = previous;
-            if let Mode::ThemePicker(picker) = &mut self.mode {
-                picker.message = Some(format!("Failed to refresh tree: {error}"));
-            }
-            return;
-        }
+        self.icon_theme = theme;
+        self.rebuild_visible();
         self.selected_theme = Some(id.clone());
         self.mode = Mode::Navigation;
-        self.error = self
-            .theme_store
-            .save_selection(&id)
-            .err()
-            .map(|error| {
-                format!(
-                    "Theme applied for this session, but selection could not be saved: {error:#}"
-                )
-            })
-            .or(warning);
+        self.preferences
+            .save_icons(self.theme_store.directory().to_owned(), id);
+        self.error = warning;
     }
 
     pub(super) fn draw_theme_picker(&mut self, frame: &mut Frame, content: Rect) {

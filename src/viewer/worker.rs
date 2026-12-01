@@ -1,9 +1,9 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, SyncSender, TrySendError},
     },
     thread,
 };
@@ -52,13 +52,13 @@ struct Request {
 #[derive(Debug)]
 pub(super) struct Response {
     pub id: u64,
-    pub result: Result<Option<Arc<Page>>, String>,
+    pub result: Result<Arc<Page>, String>,
 }
 
 #[derive(Debug)]
 pub(super) struct Client {
     requests: SyncSender<Request>,
-    results: Receiver<Response>,
+    results: Arc<Mutex<Option<Response>>>,
     pub progress: Arc<Progress>,
     pending: Option<Request>,
 }
@@ -66,7 +66,8 @@ pub(super) struct Client {
 impl Client {
     pub fn start(path: PathBuf, snapshot: Option<super::Snapshot>) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
-        let (outgoing, results) = mpsc::sync_channel(1);
+        let results = Arc::new(Mutex::new(None));
+        let outgoing = Arc::clone(&results);
         let progress = Arc::new(Progress {
             generation: AtomicU64::new(0),
             offset: AtomicU64::new(0),
@@ -90,24 +91,39 @@ impl Client {
                         continue;
                     }
                     let result = match &mut source {
-                        Ok(source) => {
-                            execute(source, request.command, &state, request.id, cached.take())
-                        }
+                        Ok(source) => execute(
+                            source,
+                            request.command,
+                            &state,
+                            request.id,
+                            cached.take(),
+                            &mut |page| {
+                                if request.id == state.generation.load(Ordering::Relaxed) {
+                                    *outgoing
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(Response {
+                                            id: request.id,
+                                            result: Ok(Arc::new(page)),
+                                        });
+                                }
+                            },
+                        ),
                         Err(error) => Err(anyhow::anyhow!("{error:#}")),
                     };
                     if request.id != state.generation.load(Ordering::Relaxed) {
                         continue;
                     }
-                    if let Ok(Some(page)) = &result {
+                    if let Ok(page) = &result {
                         cached = Some(page.clone());
                     }
                     let response = Response {
                         id: request.id,
                         result: result.map_err(|error| format!("{error:#}")),
                     };
-                    if outgoing.send(response).is_err() {
-                        break;
-                    }
+                    *outgoing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(response);
                 }
             })?;
         Ok(Self {
@@ -137,13 +153,11 @@ impl Client {
 
     pub fn poll(&mut self) -> Option<Response> {
         self.flush();
-        let mut latest = None;
-        while let Ok(response) = self.results.try_recv() {
-            if response.id == self.progress.generation.load(Ordering::Relaxed) {
-                latest = Some(response);
-            }
-        }
-        latest
+        self.results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .filter(|response| response.id == self.progress.generation.load(Ordering::Relaxed))
     }
 
     pub fn cancel(&mut self) {
@@ -165,7 +179,8 @@ fn execute(
     progress: &Progress,
     id: u64,
     cached: Option<Arc<Page>>,
-) -> Result<Option<Arc<Page>>> {
+    publish: &mut impl FnMut(Page),
+) -> Result<Arc<Page>> {
     source.unchanged()?;
     if let (Command::Page(view), Some(page)) = (&command, &cached) {
         let mut previous = page.view.clone();
@@ -180,7 +195,7 @@ fn execute(
             let mut page = (**page).clone();
             page.view = view.clone();
             page.notice = None;
-            return Ok(Some(Arc::new(page)));
+            return Ok(Arc::new(page));
         }
     }
     // Release the cached text before reading its replacement (two screens at most).
@@ -201,6 +216,10 @@ fn execute(
             initial,
             mut view,
         } => {
+            let changed_query = view.hit.as_ref().is_some_and(|hit| hit.query != query);
+            if changed_query {
+                view.hit = None;
+            }
             let (line, byte) = if initial {
                 (view.selected, None)
             } else if let Some(hit) = &view.hit
@@ -219,7 +238,9 @@ fn execute(
                 (view.selected, None)
             };
             let Some(hit) = source.find(&query, line, byte, backwards, progress, id)? else {
-                return Ok(None);
+                let mut page = source.page(view, progress, id, publish)?;
+                page.notice = Some("No match before the file boundary".into());
+                return Ok(Arc::new(page));
             };
             view.selected = hit.line;
             view.top = hit.line.saturating_sub(view.height as u64 / 2).max(1);
@@ -234,5 +255,5 @@ fn execute(
     };
     view.height = view.height.max(1);
     view.width = view.width.max(1);
-    Ok(Some(Arc::new(source.page(view, progress, id)?)))
+    Ok(Arc::new(source.page(view, progress, id, publish)?))
 }

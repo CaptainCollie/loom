@@ -1,10 +1,10 @@
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -13,36 +13,13 @@ use unicode_width::UnicodeWidthStr;
 
 use super::worker::Progress;
 use super::{ContentVersion, Snapshot, input::Stream};
+use crate::file_metadata::FileVersion;
 
 const BLOCK: usize = 64 * 1024;
 const CHECKPOINT_INTERVAL: u64 = 4 * 1024 * 1024;
-// The old screen and its replacement together stay below the 8 MiB text budget.
-const PAGE_BUDGET: usize = 4 * 1024 * 1024;
-
-/// A metadata marker for detecting file changes, not a content identity guarantee.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileVersion {
-    pub length: u64,
-    pub modified: Option<SystemTime>,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64),
-}
-
-impl FileVersion {
-    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-            #[cfg(unix)]
-            identity: {
-                use std::os::unix::fs::MetadataExt;
-                (metadata.dev(), metadata.ino())
-            },
-        }
-    }
-}
+const PREVIEW_BUDGET: usize = 32 * 1024;
+// Reserve two small previews (the mailbox and its replacement) within 8 MiB.
+const PAGE_BUDGET: usize = (8 * 1024 * 1024 - 2 * PREVIEW_BUDGET) / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hit {
@@ -63,7 +40,7 @@ pub(crate) struct View {
     pub hit: Option<Hit>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Row {
     pub number: u64,
     pub text: String,
@@ -71,7 +48,7 @@ pub(crate) struct Row {
     pub mapping: Vec<DisplayRange>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct DisplayRange {
     pub source: Range<u64>,
     pub display: Range<usize>,
@@ -79,6 +56,7 @@ pub(crate) struct DisplayRange {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
+    pub complete: bool,
     pub version: ContentVersion,
     pub view: View,
     pub rows: Arc<[Row]>,
@@ -117,20 +95,13 @@ pub(super) struct Source {
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.file_type().is_file() {
+        if !crate::file_metadata::regular(&metadata) {
             bail!("Only regular files can be viewed");
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
-                bail!("Links and reparse points cannot be viewed");
-            }
         }
         let file =
             File::open(path).with_context(|| format!("Failed to open '{}'", path.display()))?;
         let opened = file.metadata()?;
-        if !opened.is_file()
+        if !crate::file_metadata::regular(&opened)
             || FileVersion::from_metadata(&metadata) != FileVersion::from_metadata(&opened)
         {
             bail!("File changed while opening; close and reopen it");
@@ -155,7 +126,7 @@ impl Source {
             return Ok(());
         };
         for metadata in [file.metadata()?, fs::symlink_metadata(&self.path)?] {
-            if !metadata.is_file()
+            if !crate::file_metadata::regular(&metadata)
                 || ContentVersion::File(FileVersion::from_metadata(&metadata)) != self.version
             {
                 bail!("File changed; close and reopen it");
@@ -278,7 +249,13 @@ impl Source {
         self.total.context("Could not determine the last line")
     }
 
-    pub fn page(&mut self, mut view: View, progress: &Progress, id: u64) -> Result<Page> {
+    pub fn page(
+        &mut self,
+        mut view: View,
+        progress: &Progress,
+        id: u64,
+        publish: &mut impl FnMut(Page),
+    ) -> Result<Page> {
         self.unchanged()?;
         let requested = view.selected.max(1);
         view.selected = requested;
@@ -299,11 +276,44 @@ impl Source {
         let last = view.top.saturating_add(view.height as u64);
         let mut rows: Vec<Row> = Vec::new();
         let mut stored = 0;
+        let version = self.version;
+        let total = self.total;
+        let mut published = Instant::now();
+        let mut last_check = published;
+        let length = self.length;
+        let mut last_stored = 0;
+        let mut last_rows = 0;
+        let mut checked = 0;
         self.scan(
             self.checkpoint(view.top, view.left),
             progress,
             id,
             |token| {
+                if token.offset.saturating_sub(checked) >= BLOCK as u64
+                    || last_check.elapsed() >= Duration::from_millis(20)
+                {
+                    progress.check(id, token.offset, length)?;
+                    checked = token.offset;
+                    last_check = Instant::now();
+                    if !rows.is_empty()
+                        && token.first
+                        && stored <= PREVIEW_BUDGET
+                        && (stored != last_stored || rows.len() != last_rows)
+                        && published.elapsed() >= Duration::from_millis(50)
+                    {
+                        publish(Page {
+                            complete: false,
+                            version,
+                            view: view.clone(),
+                            rows: rows.clone().into(),
+                            total,
+                            notice: None,
+                        });
+                        last_stored = stored;
+                        last_rows = rows.len();
+                        published = Instant::now();
+                    }
+                }
                 if token.line >= last {
                     return Ok(false);
                 }
@@ -384,7 +394,7 @@ impl Source {
                 view.selected = view.selected.min(total);
                 view.top = top;
                 drop(rows);
-                let mut page = self.page(view, progress, id)?;
+                let mut page = self.page(view, progress, id, publish)?;
                 if requested > total {
                     page.notice = Some(format!("Requested line {requested}; last line is {total}"));
                 }
@@ -400,6 +410,7 @@ impl Source {
             }
         }
         Ok(Page {
+            complete: true,
             version: self.version,
             view,
             rows: rows.into(),
@@ -436,70 +447,91 @@ impl Source {
             prefix[i] = matched;
         }
         let mut starts = std::collections::VecDeque::new();
-        let mut found = None;
-        matched = 0;
-        let start = if backwards {
-            self.index[0]
-        } else {
-            let checkpoint = self.checkpoint(line, 0);
-            if checkpoint.line == line {
-                // Column zero may follow leading zero-width graphemes that still need searching.
-                Checkpoint {
-                    offset: checkpoint.line_start,
-                    column: 0,
-                    ..checkpoint
-                }
+        let mut window = self
+            .index
+            .partition_point(|entry| {
+                entry.line < line || entry.line == line && byte.is_some_and(|at| entry.offset < at)
+            })
+            .saturating_sub(1);
+        let mut window_end: Option<u64> = None;
+        loop {
+            let mut found = None;
+            matched = 0;
+            starts.clear();
+            let start = if backwards {
+                self.index[window]
             } else {
-                checkpoint
-            }
-        };
-        self.scan(start, progress, id, |token| {
-            if backwards
-                && (token.line > line
-                    || token.line == line
-                        && byte
-                            .is_none_or(|at| token.offset >= at.saturating_add(query.len() as u64)))
-            {
-                return Ok(false);
-            }
-            if !backwards && (token.line < line || byte.is_some_and(|at| token.offset < at)) {
-                return Ok(true);
-            }
-            if token.ch == '\n' {
-                matched = 0;
-                starts.clear();
-                return Ok(true);
-            }
-            starts.push_back((token.offset, token.line, token.column));
-            if starts.len() > pattern.len() {
-                starts.pop_front();
-            }
-            while matched > 0 && token.ch != pattern[matched] {
-                matched = prefix[matched - 1];
-            }
-            if token.ch == pattern[matched] {
-                matched += 1;
-            }
-            if matched == pattern.len() {
-                if let Some(&(offset, line, column)) = starts.front()
-                    && (!backwards || byte.is_none_or(|at| offset < at))
-                {
-                    found = Some(Hit {
-                        query: query.to_owned(),
-                        line,
-                        bytes: offset..token.end,
-                        column,
-                        end_column: token.end_column,
-                    });
+                let checkpoint = self.checkpoint(line, 0);
+                if checkpoint.line == line {
+                    // Column zero may follow leading zero-width graphemes that still need searching.
+                    Checkpoint {
+                        offset: checkpoint.line_start,
+                        column: 0,
+                        ..checkpoint
+                    }
+                } else {
+                    checkpoint
                 }
-                matched = prefix[matched - 1];
-                if !backwards {
+            };
+            self.scan(start, progress, id, |token| {
+                if window_end
+                    .is_some_and(|end| token.offset >= end.saturating_add(query.len() as u64))
+                {
                     return Ok(false);
                 }
+                if backwards
+                    && (token.line > line
+                        || token.line == line
+                            && byte.is_none_or(|at| {
+                                token.offset >= at.saturating_add(query.len() as u64)
+                            }))
+                {
+                    return Ok(false);
+                }
+                if !backwards && (token.line < line || byte.is_some_and(|at| token.offset < at)) {
+                    return Ok(true);
+                }
+                if token.ch == '\n' {
+                    matched = 0;
+                    starts.clear();
+                    return Ok(true);
+                }
+                starts.push_back((token.offset, token.line, token.column));
+                if starts.len() > pattern.len() {
+                    starts.pop_front();
+                }
+                while matched > 0 && token.ch != pattern[matched] {
+                    matched = prefix[matched - 1];
+                }
+                if token.ch == pattern[matched] {
+                    matched += 1;
+                }
+                if matched == pattern.len() {
+                    if let Some(&(offset, line, column)) = starts.front()
+                        && (!backwards || byte.is_none_or(|at| offset < at))
+                        && window_end.is_none_or(|end| offset < end)
+                    {
+                        found = Some(Hit {
+                            query: query.to_owned(),
+                            line,
+                            bytes: offset..token.end,
+                            column,
+                            end_column: token.end_column,
+                        });
+                    }
+                    matched = prefix[matched - 1];
+                    if !backwards {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            if found.is_some() || !backwards || window == 0 {
+                return Ok(found);
             }
-            Ok(true)
-        })?;
-        Ok(found)
+            window_end = Some(start.offset);
+            window -= 1;
+        }
     }
 }
 

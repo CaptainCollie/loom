@@ -1,4 +1,5 @@
 use super::{HighlightedPage, StyledRange};
+use crate::file_metadata::{FileVersion, regular};
 use crate::viewer::Page;
 use crate::viewer::{Snapshot, input::Stream};
 use anyhow::{Context, Result, ensure};
@@ -12,7 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use syntect::{
     easy::HighlightLines,
@@ -119,8 +120,7 @@ struct Checkpoint {
 struct Engine {
     path: PathBuf,
     reader: BufReader<Stream>,
-    length: u64,
-    modified: Option<SystemTime>,
+    version: Option<FileVersion>,
     syntax: Option<usize>,
     checkpoints: VecDeque<Checkpoint>,
     theme: Option<Arc<Theme>>,
@@ -133,35 +133,22 @@ fn syntaxes() -> &'static SyntaxSet {
 
 impl Engine {
     fn open(path: &Path, snapshot: Option<Snapshot>) -> Result<Self> {
-        let (stream, length, modified) = if let Some(snapshot) = snapshot {
-            let length = snapshot.text.len() as u64;
-            (
-                Stream::Snapshot(std::io::Cursor::new(snapshot)),
-                length,
-                None,
-            )
+        let (stream, version) = if let Some(snapshot) = snapshot {
+            (Stream::Snapshot(std::io::Cursor::new(snapshot)), None)
         } else {
             let metadata = fs::symlink_metadata(path)?;
-            ensure!(
-                metadata.file_type().is_file(),
-                "Only regular files can be highlighted"
-            );
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    metadata.file_attributes() & 0x400 == 0,
-                    "Cannot highlight reparse points"
-                );
-            }
+            ensure!(regular(&metadata), "Only regular files can be highlighted");
             let file = File::open(path)?;
             let opened = file.metadata()?;
             ensure!(
-                opened.len() == metadata.len()
-                    && opened.modified().ok() == metadata.modified().ok(),
+                regular(&opened)
+                    && FileVersion::from_metadata(&opened) == FileVersion::from_metadata(&metadata),
                 "File changed while opening"
             );
-            (Stream::File(file), opened.len(), opened.modified().ok())
+            (
+                Stream::File(file),
+                Some(FileVersion::from_metadata(&opened)),
+            )
         };
         let mut reader = BufReader::with_capacity(64 * 1024, stream);
         let mut first = Vec::new();
@@ -190,8 +177,7 @@ impl Engine {
         Ok(Self {
             path: path.into(),
             reader,
-            length,
-            modified,
+            version,
             syntax,
             checkpoints: VecDeque::new(),
             theme: None,
@@ -203,9 +189,7 @@ impl Engine {
         };
         for metadata in [file.metadata()?, fs::symlink_metadata(&self.path)?] {
             ensure!(
-                metadata.is_file()
-                    && metadata.len() == self.length
-                    && metadata.modified().ok() == self.modified,
+                regular(&metadata) && Some(FileVersion::from_metadata(&metadata)) == self.version,
                 "File changed; close and reopen it"
             );
         }
@@ -218,6 +202,12 @@ impl Engine {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<HighlightedPage> {
         self.unchanged()?;
+        if let crate::viewer::ContentVersion::File(version) = page.version {
+            ensure!(
+                Some(version) == self.version,
+                "Syntax source does not match the page"
+            );
+        }
         let Some(syntax) = self.syntax else {
             return Ok(HighlightedPage {
                 rows: Vec::new(),

@@ -1,3 +1,6 @@
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 #[derive(Debug, Default)]
 pub(super) struct TextInput {
     text: String,
@@ -14,6 +17,21 @@ impl TextInput {
             .char_indices()
             .nth(self.cursor)
             .map_or(self.text.len(), |(index, _)| index)
+    }
+
+    pub(super) fn visible(&self, width: usize) -> (&str, usize) {
+        let cursor = self.byte_index();
+        let mut start = cursor;
+        let mut cells = 0;
+        for (index, grapheme) in self.text[..cursor].grapheme_indices(true).rev() {
+            let next = cells + grapheme.width();
+            if next >= width {
+                break;
+            }
+            start = index;
+            cells = next;
+        }
+        (&self.text[start..], cells)
     }
 
     pub(super) fn insert(&mut self, ch: char) {
