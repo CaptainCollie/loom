@@ -43,11 +43,9 @@ impl ReaderKey {
             && reader.target == self.target
             && reader.viewer.path == self.path
             && !reader.viewer.invalidated
-            && reader
-                .viewer
-                .page
-                .as_ref()
-                .is_some_and(|page| page.version == self.version)
+            && reader.viewer.page.as_ref().is_some_and(|page| {
+                page.version == self.version && page.format.byte_compatible() && !page.replacements
+            })
     }
 }
 
@@ -203,6 +201,13 @@ impl App {
         let Some(page) = &reader.viewer.page else {
             return;
         };
+        if !page.format.byte_compatible() || page.replacements {
+            reader.diff = DiffState::Skipped(DiffSkipReason::UnsupportedEncoding);
+            reader.diff_watch.basis = None;
+            self.diff_jobs.cancel();
+            self.diff_probes.cancel();
+            return;
+        }
         if reader.diff_watch.version != Some(page.version) {
             reader.diff_watch.message = None;
             reader.comparison = None;
@@ -235,6 +240,9 @@ impl App {
         let Some(page) = &reader.viewer.page else {
             return;
         };
+        if !page.format.byte_compatible() || page.replacements {
+            return;
+        }
         self.diff_probes.start(
             ReaderKey {
                 path: reader.viewer.path.clone(),

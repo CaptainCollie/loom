@@ -140,6 +140,8 @@ impl App {
         if matches!(&self.mode, Mode::Read(_)) {
             self.draw_reader(frame, content_area);
             self.draw_syntax_picker(frame, content_area);
+        } else if matches!(self.mode, Mode::Search) {
+            self.draw_search(frame, content_area);
         } else {
             let input_height = match &self.mode {
                 Mode::Create { .. } | Mode::Rename { .. } => 4,
@@ -157,7 +159,7 @@ impl App {
         }
     }
 
-    fn draw_tree(&mut self, frame: &mut Frame, tree_area: Rect) {
+    pub(super) fn draw_tree(&mut self, frame: &mut Frame, tree_area: Rect) {
         let mut block = Block::bordered().title(self.base_dir.display().to_string());
         let highlight_symbol = "> ";
         let width =
@@ -311,6 +313,8 @@ impl App {
                 ("Enter", "read"),
                 ("Backspace", "delete"),
                 ("F2", "rename"),
+                ("/", "find file"),
+                ("Ctrl+f", "find text"),
                 ("q", "quit"),
                 ("Ctrl+C", "quit"),
             ],
@@ -352,12 +356,13 @@ impl App {
                 ("Esc", "cancel"),
                 ("Ctrl+C", "quit"),
             ],
+            Mode::Search => self.search_hints(),
         };
         hint_lines(actions, width)
     }
 }
 
-fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
+pub(super) fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
     let prefix = text_prefix(&entry.prefix, width);
     let mut used = prefix.width();
     let mut spans = vec![Span::raw(prefix.to_owned())];
@@ -418,7 +423,7 @@ fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn text_prefix(text: &str, width: usize) -> &str {
+pub(super) fn text_prefix(text: &str, width: usize) -> &str {
     let mut used = 0;
     let mut end = 0;
     for (index, grapheme) in text.grapheme_indices(true) {

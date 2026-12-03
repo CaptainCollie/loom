@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(crate) use input::{ContentVersion, Snapshot};
-pub(crate) use source::{Page, View};
+pub(crate) use source::{Hit, Page, View};
 use worker::{Client, Command};
 
 #[derive(Debug)]
@@ -31,16 +31,24 @@ pub(crate) struct Viewer {
 
 impl Viewer {
     pub fn open(path: PathBuf) -> std::io::Result<Self> {
-        Self::open_input(path, None)
+        Self::open_input(path, None, None)
     }
 
     pub fn open_snapshot(path: PathBuf, snapshot: Snapshot) -> std::io::Result<Self> {
-        Self::open_input(path, Some(snapshot))
+        Self::open_input(path, Some(snapshot), None)
     }
 
-    fn open_input(path: PathBuf, snapshot: Option<Snapshot>) -> std::io::Result<Self> {
-        let client = Client::start(path.clone(), snapshot.clone())?;
-        let syntax = crate::syntax::Client::start(path.clone(), snapshot)?;
+    pub fn open_encoded(path: PathBuf, format: crate::text::Format) -> std::io::Result<Self> {
+        Self::open_input(path, None, Some(format))
+    }
+
+    fn open_input(
+        path: PathBuf,
+        snapshot: Option<Snapshot>,
+        format: Option<crate::text::Format>,
+    ) -> std::io::Result<Self> {
+        let client = Client::start(path.clone(), snapshot.clone(), format)?;
+        let syntax = crate::syntax::Client::start(path.clone(), snapshot, format)?;
         Ok(Self {
             path,
             page: None,

@@ -2,11 +2,10 @@ use super::{HighlightedPage, StyledRange};
 use crate::file_metadata::{FileVersion, regular};
 use crate::viewer::Page;
 use crate::viewer::{Snapshot, input::Stream};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -41,7 +40,11 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub fn start(path: PathBuf, snapshot: Option<Snapshot>) -> std::io::Result<Self> {
+    pub fn start(
+        path: PathBuf,
+        snapshot: Option<Snapshot>,
+        format: Option<crate::text::Format>,
+    ) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
         let (outgoing, results) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicU64::new(0));
@@ -51,7 +54,7 @@ impl Client {
         std::thread::Builder::new()
             .name("loom-syntax".into())
             .spawn(move || {
-                let mut engine = Engine::open(&path, snapshot);
+                let mut engine = Engine::open(&path, snapshot, format);
                 while let Ok(request) = incoming.recv() {
                     let cancelled = || {
                         done.load(Ordering::Relaxed) || state.load(Ordering::Relaxed) != request.id
@@ -119,7 +122,7 @@ struct Checkpoint {
 }
 struct Engine {
     path: PathBuf,
-    reader: BufReader<Stream>,
+    reader: crate::text::Reader<Stream>,
     version: Option<FileVersion>,
     syntax: Option<usize>,
     checkpoints: VecDeque<Checkpoint>,
@@ -132,7 +135,12 @@ fn syntaxes() -> &'static SyntaxSet {
 }
 
 impl Engine {
-    fn open(path: &Path, snapshot: Option<Snapshot>) -> Result<Self> {
+    fn open(
+        path: &Path,
+        snapshot: Option<Snapshot>,
+        format: Option<crate::text::Format>,
+    ) -> Result<Self> {
+        let snapshot_input = snapshot.is_some();
         let (stream, version) = if let Some(snapshot) = snapshot {
             (Stream::Snapshot(std::io::Cursor::new(snapshot)), None)
         } else {
@@ -150,10 +158,17 @@ impl Engine {
                 Some(FileVersion::from_metadata(&opened)),
             )
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, stream);
-        let mut first = Vec::new();
-        read_line(&mut reader, &mut first)?;
-        let first = std::str::from_utf8(&first).unwrap_or("");
+        let mut reader = crate::text::Reader::new(
+            stream,
+            if snapshot_input {
+                Some(crate::text::Format::default())
+            } else {
+                format
+            },
+        )?;
+        let mut first = crate::text::Line::default();
+        reader.line(&mut first, LINE_LIMIT)?;
+        let first = first.as_str();
         let set = syntaxes();
         let syntax = set
             .find_syntax_by_extension(
@@ -240,13 +255,17 @@ impl Engine {
                 ),
             )
         } else {
-            (1, 0, HighlightLines::new(&set.syntaxes()[syntax], theme))
+            (
+                1,
+                self.reader.format().bom as u64,
+                HighlightLines::new(&set.syntaxes()[syntax], theme),
+            )
         };
-        self.reader.seek(SeekFrom::Start(offset))?;
+        self.reader.seek(offset)?;
         let started = Instant::now();
         let begin = offset;
         let mut rows = Vec::with_capacity(page.rows.len());
-        let mut bytes = Vec::new();
+        let mut decoded = crate::text::Line::default();
         let mut count = 0;
         let last = page.rows.last().map_or(page.view.top, |row| row.number);
         while line <= last {
@@ -261,20 +280,20 @@ impl Engine {
                 offset - begin <= CONTEXT_LIMIT,
                 "Syntax context exceeds 8 MiB; showing plain text"
             );
-            let length = read_line(&mut self.reader, &mut bytes)?;
-            if length == 0 {
+            if !self.reader.line(&mut decoded, LINE_LIMIT)? {
                 break;
             }
-            let text = std::str::from_utf8(&bytes).context("Syntax input is not UTF-8")?;
+            let text = decoded.as_str();
             let tokens = highlighter.highlight_line(text, set)?;
             if let Some(row) = page.rows.iter().find(|row| row.number == line) {
                 let mut styled = Vec::new();
-                let mut token_offset = offset;
+                let mut token_offset = 0;
                 for (style, text) in tokens {
-                    let end = token_offset + text.len() as u64;
+                    let end = token_offset + text.len();
+                    let source = decoded.source(token_offset..end);
                     for mapping in &row.mapping {
-                        let start = mapping.source.start.max(token_offset);
-                        let stop = mapping.source.end.min(end);
+                        let start = mapping.source.start.max(source.start);
+                        let stop = mapping.source.end.min(source.end);
                         if start >= stop {
                             continue;
                         }
@@ -312,7 +331,7 @@ impl Engine {
                 }
                 rows.push(styled);
             }
-            offset += length as u64;
+            offset = self.reader.position();
             line += 1;
             if (line - 1) % 256 == 0 {
                 let (highlight, parse) = highlighter.state();
@@ -337,30 +356,4 @@ impl Engine {
             notice: None,
         })
     }
-}
-
-// Never allocate an unbounded line just to pass it to the regex engine.
-fn read_line(reader: &mut impl BufRead, output: &mut Vec<u8>) -> Result<usize> {
-    output.clear();
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            break;
-        }
-        let count = buffer
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(buffer.len(), |at| at + 1);
-        ensure!(
-            output.len() + count <= LINE_LIMIT,
-            "Syntax line exceeds 64 KiB; showing plain text"
-        );
-        let complete = buffer[count - 1] == b'\n';
-        output.extend_from_slice(&buffer[..count]);
-        reader.consume(count);
-        if complete {
-            break;
-        }
-    }
-    Ok(output.len())
 }

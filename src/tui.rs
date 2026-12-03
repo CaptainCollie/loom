@@ -6,6 +6,7 @@ mod icons;
 mod input;
 mod preferences;
 mod reader;
+mod search;
 mod sizes;
 mod svg_color;
 mod syntax_picker;
@@ -55,11 +56,13 @@ pub(crate) struct App {
     file_refresh: file_refresh::FileRefresh,
     reader_session: u64,
     sizes: sizes::Sizes,
+    search: search::Search,
 }
 
 #[derive(Debug)]
 enum Mode {
     Navigation,
+    Search,
     Rename {
         path: PathBuf,
         input: TextInput,
@@ -119,6 +122,7 @@ impl App {
             file_refresh: file_refresh::FileRefresh::default(),
             reader_session: 0,
             sizes: sizes::Sizes::default(),
+            search: search::Search::default(),
         };
         app.rebuild_visible();
         Ok(app)
@@ -167,6 +171,7 @@ impl App {
                 _ = bg_interval.tick() => {
                     dirty |= self.poll_reader();
                     dirty |= self.poll_themes();
+                    dirty |= self.poll_search().await;
                 }
                 _ = tree_interval.tick() => {
                     self.request_file_refresh();
@@ -302,6 +307,7 @@ impl App {
         let tree_result = self.tree.shutdown().await;
         let operation_result = self.file_ops.shutdown().await;
         let preferences_result = self.preferences.shutdown().await;
+        let search_result = self.search.shutdown().await;
         git_result
             .and(diff_result)
             .and(probe_result)
@@ -309,6 +315,7 @@ impl App {
             .and(size_result)
             .and(tree_result)
             .and(operation_result)?;
+        search_result?;
         preferences_result
     }
 
@@ -327,8 +334,20 @@ impl App {
         if matches!(self.mode, Mode::Rename { .. }) && self.file_ops.busy() {
             return;
         }
-        let text_input = (matches!(self.mode, Mode::Create { .. } | Mode::Rename { .. })
-            || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some()))
+        // Windows reports Ctrl+F as Ctrl+а with the Russian keyboard layout.
+        let find_text = matches!(key_event.code, KeyCode::Char('f' | 'F'))
+            || cfg!(windows) && matches!(key_event.code, KeyCode::Char('а' | 'А'));
+        if matches!(self.mode, Mode::Navigation)
+            && find_text
+            && key_event.modifiers == KeyModifiers::CONTROL
+        {
+            self.begin_search(crate::search::Kind::Content);
+            return;
+        }
+        let text_input = (matches!(
+            self.mode,
+            Mode::Create { .. } | Mode::Rename { .. } | Mode::Search
+        ) || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some()))
             && matches!(key_event.code, KeyCode::Char(ch) if !ch.is_control())
             && (!key_event
                 .modifiers
@@ -380,6 +399,7 @@ impl App {
                 matches!(key_event.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
             }
             Mode::ThemePicker(_) => false,
+            Mode::Search => false,
         };
         if acknowledges_error {
             self.error = None;
@@ -391,11 +411,13 @@ impl App {
             Mode::ConfirmDelete { .. } => self.handle_delete_key(key_event, screen),
             Mode::Read(_) => self.handle_read_key(key_event),
             Mode::ThemePicker(_) => self.handle_theme_key(key_event),
+            Mode::Search => self.handle_search_key(key_event),
         }
     }
 
     fn handle_navigation_key(&mut self, key_event: KeyEvent) {
         match key_event.code {
+            KeyCode::Char('/') => self.begin_search(crate::search::Kind::Files),
             KeyCode::Char('r') => {
                 self.sync_sizes();
                 self.sizes.request_full();
@@ -658,6 +680,7 @@ impl App {
     }
 
     fn exit(&mut self) {
+        self.search.cancel();
         self.tree.cancel();
         self.file_ops.cancel();
         self.sizes.cancel();

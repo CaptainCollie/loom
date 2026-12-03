@@ -15,7 +15,7 @@ use std::{
 };
 mod source;
 mod worker;
-use source::EntryOrigin;
+pub(super) use source::EntryOrigin;
 pub(super) use worker::Completion;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl App {
         self.request_tree();
     }
     fn request_tree(&mut self) {
-        if self.exit {
+        if self.exit || self.search.active() {
             return;
         }
         self.tree.jobs.request(worker::Request {

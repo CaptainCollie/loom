@@ -37,6 +37,7 @@ pub(super) struct Reader {
     pub(super) diff: DiffState,
     pub(super) diff_watch: super::file_diff::DiffWatch,
     pub(super) viewer: Viewer,
+    pub(super) search_version: Option<crate::file_metadata::FileVersion>,
     pub(super) prompt: Option<Prompt>,
     desired: (usize, usize),
     pub(super) syntax_picker: Option<super::syntax_picker::Picker>,
@@ -153,6 +154,8 @@ impl Reader {
         };
         let page = self.viewer.page.as_ref()?;
         (!self.viewer.invalidated
+            && page.format.byte_compatible()
+            && !page.replacements
             && diff.request_id == self.diff_watch.generation
             && diff.path == self.viewer.path
             && diff.version == page.version)
@@ -165,6 +168,16 @@ impl App {
         let Mode::Read(reader) = &mut self.mode else {
             return;
         };
+        if reader
+            .viewer
+            .page
+            .as_ref()
+            .is_some_and(|page| !page.format.byte_compatible() || page.replacements)
+        {
+            reader.diff_watch.message =
+                Some("Git diff: unsupported encoding; showing decoded text".into());
+            return;
+        }
         if reader.comparison_mode == ComparisonMode::WorkingTree
             && matches!(
                 reader.diff,
@@ -226,6 +239,7 @@ impl App {
         }
         viewer.restore(view, target.query);
         reader.replace_viewer(viewer);
+        reader.search_version = None;
         reader.session = session;
         self.reader_session = session;
         reader.comparison_mode = if staged {
@@ -256,6 +270,25 @@ impl App {
             ReaderTarget::File
         };
         let comparison_mode = entry.origin.comparison_mode();
+        self.open_reader_path(path, target, comparison_mode);
+    }
+
+    pub(super) fn open_reader_path(
+        &mut self,
+        path: std::path::PathBuf,
+        target: ReaderTarget,
+        comparison_mode: ComparisonMode,
+    ) {
+        self.open_reader_encoded(path, target, comparison_mode, None);
+    }
+
+    pub(super) fn open_reader_encoded(
+        &mut self,
+        path: std::path::PathBuf,
+        target: ReaderTarget,
+        comparison_mode: ComparisonMode,
+        format: Option<crate::text::Format>,
+    ) {
         self.ensure_syntax_catalog();
         let opened = if target == ReaderTarget::Deleted {
             Viewer::open_snapshot(
@@ -265,6 +298,8 @@ impl App {
                     identity: 0,
                 },
             )
+        } else if let Some(format) = format {
+            Viewer::open_encoded(path, format)
         } else {
             Viewer::open(path)
         };
@@ -289,6 +324,7 @@ impl App {
                     diff: DiffState::Waiting,
                     diff_watch: super::file_diff::DiffWatch::default(),
                     viewer,
+                    search_version: None,
                     prompt: None,
                     desired: (0, 0),
                     syntax_picker: None,
@@ -305,6 +341,27 @@ impl App {
             return changed;
         };
         changed |= reader.viewer.poll();
+        if reader.search_version.is_some() && reader.viewer.invalidated {
+            let message = reader
+                .viewer
+                .message
+                .clone()
+                .unwrap_or_else(|| "Cannot open search result".into());
+            self.leave_reader();
+            self.restart_search_with_message(format!("{message}; refreshing search"));
+            return true;
+        }
+        if let Some(expected) = reader.search_version
+            && let Some(page) = &reader.viewer.page
+        {
+            if page.version != crate::viewer::ContentVersion::File(expected) {
+                self.restart_changed_search();
+                return true;
+            }
+            if page.complete {
+                reader.search_version = None;
+            }
+        }
         if reader.open_deletion
             && let Some(diff) = reader.current_diff()
         {
@@ -410,9 +467,7 @@ impl App {
                 if let Some(catalog) = &self.syntax_catalog {
                     catalog.cancel();
                 }
-                self.mode = Mode::Navigation;
-                self.require_git_refresh();
-                self.refresh_tree();
+                self.leave_reader();
             }
             return;
         }
@@ -505,13 +560,31 @@ impl App {
         let mut status = if reader.viewer.busy {
             reader.viewer.progress()
         } else {
-            reader
+            let mut status = format!("Line {} / {total}", view.selected);
+            if let Some(message) = reader
                 .viewer
                 .message
-                .clone()
-                .or_else(|| reader.viewer.syntax_message.clone())
-                .unwrap_or_else(|| format!("Line {} / {total}", view.selected))
+                .as_ref()
+                .or(reader.viewer.syntax_message.as_ref())
+            {
+                status.push_str(" · ");
+                status.push_str(message);
+            }
+            status
         };
+        if let Some(page) = &reader.viewer.page {
+            let fallback = if page.format.uncertain {
+                " · uncertain encoding"
+            } else {
+                ""
+            };
+            let replaced = if page.replacements {
+                " · � replacements"
+            } else {
+                ""
+            };
+            status = format!("{}{fallback}{replaced} · {status}", page.format.name());
+        }
         if let Some(message) = reader
             .diff_watch
             .message

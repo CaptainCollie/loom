@@ -1,15 +1,14 @@
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use crate::text::{self, cell_width};
 use anyhow::{Context, Result, bail};
 use unicode_segmentation::GraphemeCursor;
-use unicode_width::UnicodeWidthStr;
 
 use super::worker::Progress;
 use super::{ContentVersion, Snapshot, input::Stream};
@@ -57,6 +56,8 @@ pub(crate) struct DisplayRange {
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
     pub complete: bool,
+    pub format: text::Format,
+    pub replacements: bool,
     pub version: ContentVersion,
     pub view: View,
     pub rows: Arc<[Row]>,
@@ -85,7 +86,7 @@ struct Token {
 
 pub(super) struct Source {
     path: PathBuf,
-    reader: BufReader<Stream>,
+    reader: text::Reader<Stream>,
     version: ContentVersion,
     length: u64,
     index: Vec<Checkpoint>,
@@ -93,7 +94,7 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, format: Option<text::Format>) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
         if !crate::file_metadata::regular(&metadata) {
             bail!("Only regular files can be viewed");
@@ -106,15 +107,17 @@ impl Source {
         {
             bail!("File changed while opening; close and reopen it");
         }
+        let reader = text::Reader::new(Stream::File(file), format)?;
+        let offset = reader.position();
         Ok(Self {
             path: path.to_owned(),
-            reader: BufReader::with_capacity(BLOCK, Stream::File(file)),
+            reader,
             version: ContentVersion::File(FileVersion::from_metadata(&opened)),
             length: opened.len(),
             index: vec![Checkpoint {
-                offset: 0,
+                offset,
                 line: 1,
-                line_start: 0,
+                line_start: offset,
                 column: 0,
             }],
             total: None,
@@ -135,15 +138,18 @@ impl Source {
         Ok(())
     }
 
-    pub fn snapshot(path: &Path, snapshot: Snapshot) -> Self {
-        Self {
+    pub fn snapshot(path: &Path, snapshot: Snapshot) -> Result<Self> {
+        let length = snapshot.text.len() as u64;
+        let identity = snapshot.identity;
+        let reader = text::Reader::new(
+            Stream::Snapshot(std::io::Cursor::new(snapshot)),
+            Some(text::Format::default()),
+        )?;
+        Ok(Self {
             path: path.to_owned(),
-            version: ContentVersion::Snapshot(snapshot.identity),
-            length: snapshot.text.len() as u64,
-            reader: BufReader::with_capacity(
-                BLOCK,
-                Stream::Snapshot(std::io::Cursor::new(snapshot)),
-            ),
+            version: ContentVersion::Snapshot(identity),
+            length,
+            reader,
             index: vec![Checkpoint {
                 offset: 0,
                 line: 1,
@@ -151,7 +157,7 @@ impl Source {
                 column: 0,
             }],
             total: None,
-        }
+        })
     }
 
     fn checkpoint(&self, line: u64, column: u64) -> Checkpoint {
@@ -171,37 +177,41 @@ impl Source {
         mut visit: impl FnMut(Token) -> Result<bool>,
     ) -> Result<()> {
         self.unchanged()?;
-        self.reader.seek(SeekFrom::Start(start.offset))?;
-        let mut position = start.offset;
+        self.reader.seek(start.offset)?;
+
         let mut line = start.line;
         let mut line_start = start.line_start;
         let mut column = start.column;
-        let mut next_check = position;
+        let mut next_check = self.reader.position();
         let mut lookahead = None;
         let mut grapheme = String::new();
-        while position < self.length || lookahead.is_some() {
-            if position >= next_check {
-                progress.check(id, position, self.length)?;
+        let mut characters = Vec::new();
+        while self.reader.position() < self.length || lookahead.is_some() {
+            if self.reader.position() >= next_check {
+                progress.check(id, self.reader.position(), self.length)?;
                 self.unchanged()?;
-                next_check = position.saturating_add(BLOCK as u64);
+                next_check = self.reader.position().saturating_add(BLOCK as u64);
             }
             let bytes = read_grapheme(
                 &mut self.reader,
-                &mut position,
                 self.length,
                 &mut lookahead,
                 &mut grapheme,
+                &mut characters,
             )?;
             let crlf = grapheme == "\r\n";
             let text = if crlf { "\n" } else { grapheme.as_str() };
-            let offset = bytes.start + u64::from(crlf);
             let end_column = column.saturating_add(cell_width(text, column));
-            for (index, ch) in text.char_indices() {
-                let offset = offset + index as u64;
+            let chars = if crlf {
+                &characters[characters.len() - 1..]
+            } else {
+                &characters[..]
+            };
+            for (index, character) in chars.iter().enumerate() {
                 if !visit(Token {
-                    ch,
-                    offset,
-                    end: offset + ch.len_utf8() as u64,
+                    ch: character.ch,
+                    offset: character.bytes.start,
+                    end: character.bytes.end,
                     line,
                     column,
                     end_column,
@@ -237,7 +247,7 @@ impl Source {
             line
         });
         self.unchanged()?;
-        progress.check(id, position, self.length)?;
+        progress.check(id, self.reader.position(), self.length)?;
         Ok(())
     }
 
@@ -278,6 +288,8 @@ impl Source {
         let mut stored = 0;
         let version = self.version;
         let total = self.total;
+        let format = self.reader.format();
+        let replacements = self.reader.has_replacements();
         let mut published = Instant::now();
         let mut last_check = published;
         let length = self.length;
@@ -303,6 +315,8 @@ impl Source {
                     {
                         publish(Page {
                             complete: false,
+                            format,
+                            replacements,
                             version,
                             view: view.clone(),
                             rows: rows.clone().into(),
@@ -411,6 +425,8 @@ impl Source {
         }
         Ok(Page {
             complete: true,
+            format: self.reader.format(),
+            replacements: self.reader.has_replacements(),
             version: self.version,
             view,
             rows: rows.into(),
@@ -474,16 +490,17 @@ impl Source {
                 }
             };
             self.scan(start, progress, id, |token| {
-                if window_end
-                    .is_some_and(|end| token.offset >= end.saturating_add(query.len() as u64))
-                {
+                if window_end.is_some_and(|end| {
+                    token.offset >= end.saturating_add((pattern.len() as u64).saturating_mul(4))
+                }) {
                     return Ok(false);
                 }
                 if backwards
                     && (token.line > line
                         || token.line == line
                             && byte.is_none_or(|at| {
-                                token.offset >= at.saturating_add(query.len() as u64)
+                                token.offset
+                                    >= at.saturating_add((pattern.len() as u64).saturating_mul(4))
                             }))
                 {
                     return Ok(false);
@@ -535,81 +552,45 @@ impl Source {
     }
 }
 
-fn cell_width(text: &str, column: u64) -> u64 {
-    if text == "\t" {
-        4 - column % 4
-    } else if text == "\n" {
-        0
-    } else if text.chars().any(char::is_control) {
-        1
-    } else {
-        text.width() as u64
-    }
-}
-
 fn read_grapheme(
-    reader: &mut BufReader<Stream>,
-    position: &mut u64,
+    reader: &mut text::Reader<Stream>,
     length: u64,
-    lookahead: &mut Option<(u64, char)>,
+    lookahead: &mut Option<text::Character>,
     text: &mut String,
+    characters: &mut Vec<text::Character>,
 ) -> Result<Range<u64>> {
     text.clear();
-    let (offset, first) = if let Some(next) = lookahead.take() {
-        next
-    } else {
-        let offset = *position;
-        (offset, read_char(reader, position)?)
-    };
-    text.push(first);
-    if first.is_control() && first != '\r' {
-        return Ok(offset..*position);
-    }
-    while *position < length {
-        let next_offset = *position;
-        let next = read_char(reader, position)?;
-        let boundary = text.len();
-        text.push(next);
-        let separate = GraphemeCursor::new(boundary, text.len(), true)
-            .is_boundary(text, 0)
-            .map_err(|error| anyhow::anyhow!("Failed to determine grapheme boundary: {error:?}"))?;
-        // shortcut: split graphemes beyond 64 KiB to keep buffering and cancellation bounded.
-        if separate || text.len() > BLOCK {
-            text.truncate(boundary);
-            *lookahead = Some((next_offset, next));
-            return Ok(offset..next_offset);
+    characters.clear();
+    let first = lookahead.take().map(Ok).unwrap_or_else(|| {
+        reader
+            .next()
+            .and_then(|ch| ch.ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into()))
+    })?;
+    let offset = first.bytes.start;
+    let control = first.ch.is_control() && first.ch != '\r';
+    text.push(first.ch);
+    characters.push(first);
+    if !control {
+        while reader.position() < length {
+            let Some(next) = reader.next()? else { break };
+            let boundary = text.len();
+            text.push(next.ch);
+            let separate = GraphemeCursor::new(boundary, text.len(), true)
+                .is_boundary(text, 0)
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to determine grapheme boundary: {error:?}")
+                })?;
+            // Bound pathological combining sequences and cancellation latency.
+            if separate || text.len() > BLOCK {
+                text.truncate(boundary);
+                *lookahead = Some(next);
+                break;
+            }
+            characters.push(next);
+            if text == "\r\n" {
+                break;
+            }
         }
-        if text == "\r\n" {
-            break;
-        }
     }
-    Ok(offset..*position)
-}
-
-fn read_char(reader: &mut BufReader<Stream>, position: &mut u64) -> Result<char> {
-    let mut bytes = [0; 4];
-    bytes[0] = read_byte(reader)?;
-    let count = match bytes[0] {
-        0..=0x7f => 1,
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
-        _ => bail!("File is not valid UTF-8"),
-    };
-    for byte in &mut bytes[1..count] {
-        *byte = read_byte(reader).context("Incomplete UTF-8 character")?;
-    }
-    let text = std::str::from_utf8(&bytes[..count]).context("File is not valid UTF-8")?;
-    *position += count as u64;
-    text.chars().next().context("Missing UTF-8 character")
-}
-
-fn read_byte(reader: &mut BufReader<Stream>) -> io::Result<u8> {
-    let byte = reader
-        .fill_buf()?
-        .first()
-        .copied()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-    reader.consume(1);
-    Ok(byte)
+    Ok(offset..characters.last().map_or(offset, |ch| ch.bytes.end))
 }

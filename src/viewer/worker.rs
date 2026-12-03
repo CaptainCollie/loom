@@ -64,7 +64,11 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub fn start(path: PathBuf, snapshot: Option<super::Snapshot>) -> std::io::Result<Self> {
+    pub fn start(
+        path: PathBuf,
+        snapshot: Option<super::Snapshot>,
+        format: Option<crate::text::Format>,
+    ) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
         let results = Arc::new(Mutex::new(None));
         let outgoing = Arc::clone(&results);
@@ -79,8 +83,8 @@ impl Client {
             .name("loom-file-reader".into())
             .spawn(move || {
                 let mut source = match snapshot {
-                    Some(snapshot) => Ok(Source::snapshot(&path, snapshot)),
-                    None => Source::open(&path),
+                    Some(snapshot) => Source::snapshot(&path, snapshot),
+                    None => Source::open(&path, format),
                 };
                 let mut cached: Option<Arc<Page>> = None;
                 while let Ok(request) = incoming.recv() {
