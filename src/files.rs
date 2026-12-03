@@ -4,15 +4,16 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::parser::Node;
 
 mod rename;
 pub(crate) use rename::rename_entry;
 
-pub(crate) fn create_file(directory: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn create_file(base: &Path, directory: &Path, name: &str) -> Result<PathBuf> {
     let target = single_name_path(directory, name)?;
+    check_creation_path(base, &target)?;
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -21,8 +22,9 @@ pub(crate) fn create_file(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-pub(crate) fn create_directory(directory: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn create_directory(base: &Path, directory: &Path, name: &str) -> Result<PathBuf> {
     let target = single_name_path(directory, name)?;
+    check_creation_path(base, &target)?;
     fs::create_dir(&target)
         .with_context(|| format!("Failed to create directory '{}'", target.display()))?;
     Ok(target)
@@ -130,15 +132,32 @@ fn single_name_path(directory: &Path, name: &str) -> Result<PathBuf> {
     safe_join(directory, name)
 }
 
-pub(crate) fn validate_tree(base: &Path, nodes: &[Node]) -> Result<()> {
+fn validate_tree(base: &Path, nodes: &[Node], cancelled: &AtomicBool) -> Result<()> {
+    validate_creation_directory(base, base)?;
+    validate_nodes(base, base, nodes, cancelled)
+}
+
+fn validate_nodes(root: &Path, base: &Path, nodes: &[Node], cancelled: &AtomicBool) -> Result<()> {
+    use crate::file_metadata::Kind;
     for node in nodes {
+        check_cancel(cancelled)?;
         match node {
             Node::File(name) => {
-                safe_join(base, name)?;
+                let target = safe_join(base, name)?;
+                ensure!(
+                    check_creation_path(root, &target)?.is_none_or(|kind| kind == Kind::File),
+                    "Not a regular file: '{}'",
+                    target.display()
+                );
             }
             Node::Dir { name, children } => {
                 let target = safe_join(base, name)?;
-                validate_tree(&target, children)?;
+                ensure!(
+                    check_creation_path(root, &target)?.is_none_or(|kind| kind == Kind::Directory),
+                    "Not a regular directory: '{}'",
+                    target.display()
+                );
+                validate_nodes(root, &target, children, cancelled)?;
             }
         }
     }
@@ -156,13 +175,16 @@ pub(crate) fn apply_tree_cancellable(
     dry_run: bool,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    check_cancel(cancelled)?;
+    validate_tree(base, nodes, cancelled)?;
     for node in nodes {
-        create_node(base, node, dry_run, cancelled)?;
+        create_node(base, base, node, dry_run, cancelled)?;
     }
     Ok(())
 }
 
 fn create_node(
+    root: &Path,
     current_dir: &Path,
     node: &Node,
     dry_run: bool,
@@ -172,17 +194,19 @@ fn create_node(
     match node {
         Node::File(name) => {
             let target = safe_join(current_dir, name)?;
+            check_creation_path(root, &target)?;
             if dry_run {
                 println!("  [FILE] {}", target.display());
                 return Ok(());
             }
             if let Some(parent) = target.parent() {
+                check_creation_path(root, parent)?;
                 fs::create_dir_all(parent).with_context(|| {
                     format!("Failed to create directory '{}'", parent.display())
                 })?;
             }
-            match fs::metadata(&target) {
-                Ok(metadata) if !metadata.is_file() => {
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if !crate::file_metadata::regular(&metadata) => {
                     bail!("Not a regular file: '{}'", target.display());
                 }
                 Ok(_) => {}
@@ -198,21 +222,30 @@ fn create_node(
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 // A concurrent replacement with a FIFO must not block cancellation or shutdown.
-                options.custom_flags(libc::O_NONBLOCK);
+                options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            check_creation_path(root, &target)?;
+            check_cancel(cancelled)?;
             let file = options
                 .open(&target)
                 .with_context(|| format!("Failed to create file '{}'", target.display()))?;
-            if !file
+            let opened = file
                 .metadata()
-                .with_context(|| format!("Cannot inspect opened file '{}'", target.display()))?
-                .is_file()
-            {
+                .with_context(|| format!("Cannot inspect opened file '{}'", target.display()))?;
+            if !crate::file_metadata::regular(&opened) {
                 bail!("Not a regular file: '{}'", target.display());
             }
         }
         Node::Dir { name, children } => {
             let target_dir = safe_join(current_dir, name)?;
+            check_creation_path(root, &target_dir)?;
             if dry_run {
                 println!("  [DIR]  {}/", target_dir.display());
             } else {
@@ -221,11 +254,71 @@ fn create_node(
                 })?;
             }
             for child in children {
-                create_node(&target_dir, child, dry_run, cancelled)?;
+                create_node(root, &target_dir, child, dry_run, cancelled)?;
             }
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_creation_directory(root: &Path, directory: &Path) -> Result<()> {
+    ensure!(
+        check_creation_path(root, directory)? == Some(crate::file_metadata::Kind::Directory),
+        "Not a regular directory: '{}'",
+        directory.display()
+    );
+    Ok(())
+}
+
+// Reject existing links component by component, including dangling links and reparse points.
+// Like the other path-based operations, this is not isolation from concurrent parent replacement.
+fn check_creation_path(root: &Path, target: &Path) -> Result<Option<crate::file_metadata::Kind>> {
+    use crate::file_metadata::{self, Kind};
+    let relative = target
+        .strip_prefix(root)
+        .context("Creation path is outside the tree")?;
+    ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+        "Unsafe creation path: '{}'",
+        target.display()
+    );
+    let metadata = fs::symlink_metadata(root)
+        .with_context(|| format!("Cannot inspect creation root '{}'", root.display()))?;
+    ensure!(
+        file_metadata::kind(&metadata) == Kind::Directory,
+        "Creation root must be a regular directory: '{}'",
+        root.display()
+    );
+    let mut path = root.to_owned();
+    let mut parts = relative
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .peekable();
+    let mut kind = Kind::Directory;
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot inspect '{}'", path.display()));
+            }
+        };
+        kind = file_metadata::kind(&metadata);
+        ensure!(
+            matches!(kind, Kind::File | Kind::Directory),
+            "Creation through links, reparse points or special files is not allowed: '{}'",
+            path.display()
+        );
+        ensure!(
+            parts.peek().is_none() || kind == Kind::Directory,
+            "Parent is not a regular directory: '{}'",
+            path.display()
+        );
+    }
+    Ok(Some(kind))
 }
 
 fn check_cancel(cancelled: &AtomicBool) -> Result<()> {

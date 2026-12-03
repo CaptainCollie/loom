@@ -5,7 +5,7 @@ use crate::viewer::{Snapshot, input::Stream};
 use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
-    fs::{self, File},
+    fs::{self},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -144,15 +144,8 @@ impl Engine {
         let (stream, version) = if let Some(snapshot) = snapshot {
             (Stream::Snapshot(std::io::Cursor::new(snapshot)), None)
         } else {
-            let metadata = fs::symlink_metadata(path)?;
-            ensure!(regular(&metadata), "Only regular files can be highlighted");
-            let file = File::open(path)?;
+            let file = crate::file_metadata::open_regular(path)?;
             let opened = file.metadata()?;
-            ensure!(
-                regular(&opened)
-                    && FileVersion::from_metadata(&opened) == FileVersion::from_metadata(&metadata),
-                "File changed while opening"
-            );
             (
                 Stream::File(file),
                 Some(FileVersion::from_metadata(&opened)),

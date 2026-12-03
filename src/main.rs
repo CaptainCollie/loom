@@ -17,12 +17,11 @@ mod viewer;
 
 use parser::parse;
 
-use crate::files::{apply_tree, validate_tree};
+use crate::files::apply_tree;
 
 fn create_structure<P: AsRef<Path>>(base_dir: P, pattern: &str, dry_run: bool) -> Result<()> {
     let nodes = parse(pattern)?;
 
-    validate_tree(base_dir.as_ref(), &nodes)?;
     apply_tree(base_dir.as_ref(), &nodes, dry_run)?;
     Ok(())
 }

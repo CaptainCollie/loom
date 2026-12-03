@@ -3,7 +3,7 @@ use crate::text::{self, columns};
 use ignore::{Walk, WalkBuilder};
 use regex::{Regex, RegexBuilder};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self},
     ops::Range,
     path::PathBuf,
@@ -307,19 +307,7 @@ impl Scan {
 impl Lines {
     fn open(path: PathBuf, metadata: &fs::Metadata) -> io::Result<Option<Self>> {
         let version = FileVersion::from_metadata(metadata);
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x00200000);
-        }
-        let file = options.open(&path)?;
+        let file = file_metadata::open_regular(&path)?;
         let opened = file.metadata()?;
         if !file_metadata::regular(&opened) || FileVersion::from_metadata(&opened) != version {
             return Ok(None);

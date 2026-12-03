@@ -1,4 +1,4 @@
-use crate::theme_archive::{Archive, resolve};
+use crate::theme_archive::{Archive, THEME_LIMIT, resolve};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,9 +109,12 @@ fn package(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
     };
     let mut entries = Vec::new();
     let mut ids = HashSet::new();
+    ensure!(
+        contributions.len() <= THEME_LIMIT,
+        "VSIX contains more than {THEME_LIMIT} syntax themes"
+    );
     for contribution in contributions {
         ensure!(!cancelled(), "Cancelled");
-        archive.remaining = 128 * 1024 * 1024;
         let theme_path = contribution
             .get("path")
             .and_then(Value::as_str)

@@ -123,16 +123,16 @@ impl FileOps {
                     kind,
                 } => {
                     anyhow::ensure!(!flag.load(Ordering::Relaxed), "Operation cancelled");
+                    files::validate_creation_directory(&base, &directory)?;
                     let path = match kind {
-                        CreateKind::File => files::create_file(&directory, &name)?,
-                        CreateKind::Directory => files::create_directory(&directory, &name)?,
+                        CreateKind::File => files::create_file(&base, &directory, &name)?,
+                        CreateKind::Directory => files::create_directory(&base, &directory, &name)?,
                         CreateKind::Structure => {
                             anyhow::ensure!(
                                 !name.trim().is_empty(),
                                 "Structure pattern must not be empty"
                             );
                             let nodes = crate::parser::parse(&name)?;
-                            files::validate_tree(&directory, &nodes)?;
                             files::apply_tree_cancellable(&directory, &nodes, false, &flag)?;
                             directory
                         }

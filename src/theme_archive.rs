@@ -4,19 +4,16 @@ use zip::ZipArchive;
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
 const TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
 const JSON_MAX_DEPTH: usize = 128;
+pub(crate) const THEME_LIMIT: usize = 512;
 pub(crate) struct Archive {
     zip: ZipArchive<File>,
     names: HashMap<String, usize>,
-    pub(crate) remaining: u64,
+    remaining: u64,
 }
 impl Archive {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "VSIX must be a regular file"
-        );
-        let mut zip = ZipArchive::new(File::open(path)?).context("Invalid VSIX/ZIP archive")?;
+        let file = crate::file_metadata::open_regular(path).context("Cannot open VSIX archive")?;
+        let mut zip = ZipArchive::new(file).context("Invalid VSIX/ZIP archive")?;
         ensure!(
             !zip.has_duplicate_names(),
             "Duplicate names in VSIX archive"
@@ -46,6 +43,10 @@ impl Archive {
         })
     }
     pub(crate) fn read(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        ensure!(
+            self.remaining > 0,
+            "VSIX import exceeds the 128 MiB package budget"
+        );
         let index = *self
             .names
             .get(name)
@@ -56,18 +57,23 @@ impl Archive {
             "Archive links are not supported: {name}"
         );
         ensure!(
-            entry.size() <= limit && entry.size() <= self.remaining,
-            "Theme data exceeds import size limit: {name}"
+            entry.size() <= limit,
+            "Theme data exceeds resource size limit: {name}"
+        );
+        ensure!(
+            entry.size() <= self.remaining,
+            "VSIX import exceeds the 128 MiB package budget: {name}"
         );
         let mut data = Vec::new();
-        (&mut entry)
-            .take(limit.min(self.remaining) + 1)
-            .read_to_end(&mut data)?;
+        let available = limit.min(self.remaining);
+        let result = (&mut entry).take(available + 1).read_to_end(&mut data);
+        // Failed/partial decompression consumes the same package budget as a successful read.
+        self.remaining = self.remaining.saturating_sub(data.len() as u64);
+        result?;
         ensure!(
-            data.len() as u64 <= limit.min(self.remaining),
+            data.len() as u64 <= available,
             "Theme data exceeds import size limit: {name}"
         );
-        self.remaining -= data.len() as u64;
         Ok(data)
     }
     pub(crate) fn json<T: serde::de::DeserializeOwned>(&mut self, name: &str) -> Result<T> {

@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use crate::theme_archive::{Archive, resolve};
+use crate::theme_archive::{Archive, THEME_LIMIT, resolve};
 use anyhow::{Context, Result, ensure};
 use ratatui::style::Color;
 use serde::Deserialize;
@@ -12,7 +12,6 @@ use serde::Deserialize;
 use super::{svg_color, theme::IconTheme};
 
 const SVG_LIMIT: u64 = 2 * 1024 * 1024;
-const TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
 const NEUTRAL: Color = Color::Rgb(126, 142, 168);
 
 #[derive(Debug, Clone, Default)]
@@ -177,11 +176,14 @@ pub(super) fn read_package(
 ) -> Result<Vec<ImportedTheme>> {
     let mut archive = Archive::open(path)?;
     let package: Package = archive.json("extension/package.json")?;
+    ensure!(
+        package.contributes.themes.len() <= THEME_LIMIT,
+        "VSIX contains more than {THEME_LIMIT} icon themes"
+    );
     let mut ids = HashSet::new();
     let mut themes = Vec::new();
     for contribution in package.contributes.themes {
         ensure!(!cancelled(), "Theme import cancelled");
-        archive.remaining = TOTAL_LIMIT;
         let theme = if contribution.id.trim().is_empty() || !ids.insert(contribution.id.clone()) {
             Err("Empty or duplicate icon theme identifier".to_owned())
         } else {

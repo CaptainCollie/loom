@@ -1,4 +1,40 @@
-use std::{fs::Metadata, time::SystemTime};
+use std::{
+    fs::{self, File, Metadata, OpenOptions},
+    io,
+    path::Path,
+    time::SystemTime,
+};
+
+/// Open without following a final link or blocking on a replacement FIFO.
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    let before = fs::symlink_metadata(path)?;
+    if !regular(&before) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Only regular files can be opened",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !regular(&opened)
+        || FileVersion::from_metadata(&before) != FileVersion::from_metadata(&opened)
+    {
+        return Err(io::Error::other("File changed while opening"));
+    }
+    Ok(file)
+}
 
 /// A metadata marker for detecting changes, not a content identity guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

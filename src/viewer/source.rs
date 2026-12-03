@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::{self},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -95,18 +95,9 @@ pub(super) struct Source {
 
 impl Source {
     pub fn open(path: &Path, format: Option<text::Format>) -> Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
-        if !crate::file_metadata::regular(&metadata) {
-            bail!("Only regular files can be viewed");
-        }
-        let file =
-            File::open(path).with_context(|| format!("Failed to open '{}'", path.display()))?;
+        let file = crate::file_metadata::open_regular(path)
+            .with_context(|| format!("Failed to open '{}'", path.display()))?;
         let opened = file.metadata()?;
-        if !crate::file_metadata::regular(&opened)
-            || FileVersion::from_metadata(&metadata) != FileVersion::from_metadata(&opened)
-        {
-            bail!("File changed while opening; close and reopen it");
-        }
         let reader = text::Reader::new(Stream::File(file), format)?;
         let offset = reader.position();
         Ok(Self {

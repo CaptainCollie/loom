@@ -309,8 +309,8 @@ fn collect_from_basis(
     if version.length > MAX_BYTES as u64 {
         return Ok(DiffOutcome::Skipped(DiffSkipReason::TooLarge));
     }
-    let mut file =
-        File::open(path).with_context(|| format!("Cannot read '{}' for diff", path.display()))?;
+    let mut file = crate::file_metadata::open_regular(path)
+        .with_context(|| format!("Cannot read '{}' for diff", path.display()))?;
     verify_file(&file, path, version)?;
 
     let before = match original[0] {
