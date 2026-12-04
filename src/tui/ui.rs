@@ -408,7 +408,7 @@ pub(super) fn tree_line(entry: &TreeEntry, width: usize) -> Line<'static> {
         if entry.origin.is_virtual() {
             Style::default().fg(Color::Red)
         } else {
-            git_name_style(entry.git_summary)
+            git_name_style(entry.git_summary, entry.is_dir)
         },
     ));
 
@@ -437,10 +437,13 @@ pub(super) fn text_prefix(text: &str, width: usize) -> &str {
     &text[..end]
 }
 
-fn git_name_style(summary: GitSummary) -> Style {
+fn git_name_style(summary: GitSummary, is_dir: bool) -> Style {
     let color = if summary.conflicted {
         Color::Red
     } else if summary.ignored {
+        if is_dir {
+            return Style::default();
+        }
         Color::DarkGray
     } else if summary.has_modified {
         Color::Yellow

@@ -164,7 +164,12 @@ impl<'a> TreeSource<'a> {
                     .cloned(),
             );
         }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.sort_by(|left, right| {
+            right
+                .is_dir
+                .cmp(&left.is_dir)
+                .then_with(|| left.name.cmp(&right.name))
+        });
         Ok(entries)
     }
 }
