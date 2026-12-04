@@ -1,11 +1,60 @@
+pub(crate) mod edit;
 pub(crate) mod themes;
 mod worker;
 
 use ratatui::style::{Color, Modifier, Style};
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 use syntect::highlighting::{FontStyle, Theme};
+use syntect::parsing::SyntaxSet;
 
 pub(crate) use worker::Client;
+
+const LINE_LIMIT: usize = 64 * 1024;
+const CONTEXT_LIMIT: usize = 8 * 1024 * 1024;
+const RANGE_LIMIT: usize = 8 * 1024 * 1024 / std::mem::size_of::<StyledRange>();
+const CHECKPOINT_LIMIT: usize = 127;
+
+fn syntaxes() -> &'static SyntaxSet {
+    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+}
+
+fn syntax_index(path: &Path, first_line: &str) -> Option<usize> {
+    let set = syntaxes();
+    set.find_syntax_by_extension(
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(""),
+    )
+    .or_else(|| {
+        set.find_syntax_by_extension(
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or(""),
+        )
+    })
+    .or_else(|| set.find_syntax_by_first_line(first_line))
+    .and_then(|syntax| {
+        set.syntaxes()
+            .iter()
+            .position(|entry| std::ptr::eq(entry, syntax))
+    })
+}
+
+pub(crate) fn base_style(theme: Option<&Theme>) -> Style {
+    theme.map_or(Style::default(), |theme| {
+        let bg = background(theme);
+        let mut style = Style::default().bg(rgb(bg, bg));
+        if let Some(fg) = theme.settings.foreground {
+            style = style.fg(rgb(fg, bg));
+        }
+        style
+    })
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct StyledRange {

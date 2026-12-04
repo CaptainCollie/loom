@@ -1,3 +1,4 @@
+mod editor;
 mod file_diff;
 mod file_ops;
 mod file_refresh;
@@ -57,6 +58,10 @@ pub(crate) struct App {
     reader_session: u64,
     sizes: sizes::Sizes,
     search: search::Search,
+    editor_autosave: crate::editor::config::Autosave,
+    editor_clipboard: String,
+    external: Option<editor::External>,
+    external_jobs: tokio::task::JoinSet<io::Result<std::process::ExitStatus>>,
 }
 
 #[derive(Debug)]
@@ -78,6 +83,7 @@ enum Mode {
         confirm: bool,
     },
     Read(Box<reader::Reader>),
+    Edit(Box<editor::Editing>),
     ThemePicker(theme_picker::ThemePicker),
 }
 
@@ -123,6 +129,10 @@ impl App {
             reader_session: 0,
             sizes: sizes::Sizes::default(),
             search: search::Search::default(),
+            editor_autosave: crate::editor::config::Autosave::default(),
+            editor_clipboard: String::new(),
+            external: None,
+            external_jobs: tokio::task::JoinSet::new(),
         };
         app.rebuild_visible();
         Ok(app)
@@ -135,6 +145,7 @@ impl App {
         let mut bg_interval = interval(Self::BACKGROUND_POLL_INTERVAL);
         bg_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
         let mut events = EventStream::new();
         self.request_git_refresh();
         self.sync_sizes();
@@ -154,6 +165,16 @@ impl App {
                         Some(Ok(event)) => {
                             dirty = true;
                             input = true;
+                            if let crossterm::event::Event::Paste(text) = &event
+                                && let Mode::Edit(editing) = &mut self.mode {
+                                editing.paste(text);
+                            } else if let crossterm::event::Event::Paste(text) = &event
+                                && (matches!(self.mode, Mode::Create { .. } | Mode::Rename { .. } | Mode::Search)
+                                    || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some())) {
+                                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                                    self.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), Rect::default());
+                                }
+                            }
                             if let Some(key) = event.as_key_press_event() {
                                 let (width, height) =
                                     crossterm::terminal::size()?;
@@ -169,6 +190,8 @@ impl App {
                     }
                 }
                 _ = bg_interval.tick() => {
+                    dirty |= self.poll_editor().await;
+                    dirty |= self.poll_external();
                     dirty |= self.poll_reader();
                     dirty |= self.poll_themes();
                     dirty |= self.poll_search().await;
@@ -176,7 +199,7 @@ impl App {
                 _ = tree_interval.tick() => {
                     self.request_file_refresh();
                     self.request_reader_probe();
-                    if !matches!(self.mode, Mode::Read(_)) {
+                    if !matches!(self.mode, Mode::Read(_) | Mode::Edit(_)) {
                         self.refresh_tree();
                         self.request_git_refresh();
                     }
@@ -246,6 +269,12 @@ impl App {
                 }
             };
 
+            if self.external.is_some() {
+                drop(events);
+                self.run_external(terminal).await?;
+                events = EventStream::new();
+                dirty = true;
+            }
             self.sync_reader_diff();
             self.sync_sizes();
             let size = self.sizes.display();
@@ -288,6 +317,9 @@ impl App {
     }
 
     pub(crate) async fn shutdown_background(&mut self) -> anyhow::Result<()> {
+        let editor_result = self.shutdown_editor().await;
+        let paste_result =
+            crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
         self.git_refresh_pending = false;
         self.cancel_reader_jobs();
         self.sizes.cancel();
@@ -315,11 +347,26 @@ impl App {
             .and(size_result)
             .and(tree_result)
             .and(operation_result)?;
+        editor_result?;
+        paste_result?;
         search_result?;
         preferences_result
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent, screen: Rect) {
+        if matches!(self.mode, Mode::Edit(_)) {
+            self.handle_editor_key(key_event);
+            return;
+        }
+        if key_event.code == KeyCode::Char('i')
+            && key_event.modifiers.is_empty()
+            && (matches!(self.mode, Mode::Navigation)
+                || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_none()
+                    && reader.comparison.is_none() && reader.syntax_picker.is_none()))
+        {
+            self.begin_editing();
+            return;
+        }
         if key_event.code == KeyCode::Esc && self.file_ops.busy() {
             self.file_ops.cancel();
             return;
@@ -398,7 +445,7 @@ impl App {
             Mode::Read(_) => {
                 matches!(key_event.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
             }
-            Mode::ThemePicker(_) => false,
+            Mode::Edit(_) | Mode::ThemePicker(_) => false,
             Mode::Search => false,
         };
         if acknowledges_error {
@@ -410,6 +457,7 @@ impl App {
             Mode::Rename { .. } => self.handle_rename_key(key_event),
             Mode::ConfirmDelete { .. } => self.handle_delete_key(key_event, screen),
             Mode::Read(_) => self.handle_read_key(key_event),
+            Mode::Edit(_) => self.handle_editor_key(key_event),
             Mode::ThemePicker(_) => self.handle_theme_key(key_event),
             Mode::Search => self.handle_search_key(key_event),
         }
@@ -680,6 +728,10 @@ impl App {
     }
 
     fn exit(&mut self) {
+        if let Mode::Edit(editing) = &mut self.mode {
+            editing.request_close(true);
+            return;
+        }
         self.search.cancel();
         self.tree.cancel();
         self.file_ops.cancel();

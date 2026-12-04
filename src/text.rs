@@ -1,6 +1,6 @@
 //! Bounded decoding with offsets in the original file, shared by text consumers.
 use std::{
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     sync::OnceLock,
 };
@@ -18,6 +18,61 @@ pub(crate) enum Encoding {
     Windows1251,
     Koi8R,
     Cp866,
+}
+
+/// Encode incrementally; never silently replace characters that cannot round-trip.
+pub(crate) struct Writer<W> {
+    output: W,
+    format: Format,
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(mut output: W, format: Format) -> io::Result<Self> {
+        if format.bom != 0 {
+            output.write_all(match format.encoding {
+                Encoding::Utf8 => b"\xef\xbb\xbf",
+                Encoding::Utf16Le => b"\xff\xfe",
+                Encoding::Utf16Be => b"\xfe\xff",
+                _ => return Err(io::Error::other("Unsupported byte-order mark")),
+            })?;
+        }
+        Ok(Self { output, format })
+    }
+
+    pub fn write_text(&mut self, text: &str) -> io::Result<()> {
+        match self.format.encoding {
+            Encoding::Utf8 => self.output.write_all(text.as_bytes()),
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                for unit in text.encode_utf16() {
+                    let bytes = if self.format.encoding == Encoding::Utf16Le {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    };
+                    self.output.write_all(&bytes)?;
+                }
+                Ok(())
+            }
+            encoding => {
+                let codec = match encoding {
+                    Encoding::Windows1251 => encoding_rs::WINDOWS_1251,
+                    Encoding::Koi8R => encoding_rs::KOI8_R,
+                    _ => encoding_rs::IBM866,
+                };
+                let (encoded, _, errors) = codec.encode(text);
+                if errors {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Text contains characters not representable in {}",
+                            self.format.name()
+                        ),
+                    ));
+                }
+                self.output.write_all(&encoded)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

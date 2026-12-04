@@ -1,4 +1,7 @@
-use super::{HighlightedPage, StyledRange};
+use super::{
+    CHECKPOINT_LIMIT, CONTEXT_LIMIT, HighlightedPage, LINE_LIMIT, RANGE_LIMIT, StyledRange,
+    syntax_index, syntaxes,
+};
 use crate::file_metadata::{FileVersion, regular};
 use crate::viewer::Page;
 use crate::viewer::{Snapshot, input::Stream};
@@ -8,7 +11,7 @@ use std::{
     fs::{self},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -17,12 +20,8 @@ use std::{
 use syntect::{
     easy::HighlightLines,
     highlighting::{HighlightState, Theme},
-    parsing::{ParseState, SyntaxSet},
+    parsing::ParseState,
 };
-
-const LINE_LIMIT: usize = 64 * 1024;
-const CONTEXT_LIMIT: u64 = 8 * 1024 * 1024;
-const RANGE_LIMIT: usize = 8 * 1024 * 1024 / std::mem::size_of::<StyledRange>();
 
 #[derive(Debug)]
 struct Request {
@@ -129,11 +128,6 @@ struct Engine {
     theme: Option<Arc<Theme>>,
 }
 
-fn syntaxes() -> &'static SyntaxSet {
-    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
-}
-
 impl Engine {
     fn open(
         path: &Path,
@@ -162,26 +156,7 @@ impl Engine {
         let mut first = crate::text::Line::default();
         reader.line(&mut first, LINE_LIMIT)?;
         let first = first.as_str();
-        let set = syntaxes();
-        let syntax = set
-            .find_syntax_by_extension(
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(""),
-            )
-            .or_else(|| {
-                set.find_syntax_by_extension(
-                    path.extension()
-                        .and_then(|extension| extension.to_str())
-                        .unwrap_or(""),
-                )
-            })
-            .or_else(|| set.find_syntax_by_first_line(first))
-            .and_then(|syntax| {
-                set.syntaxes()
-                    .iter()
-                    .position(|entry| std::ptr::eq(entry, syntax))
-            });
+        let syntax = syntax_index(path, first);
         Ok(Self {
             path: path.into(),
             reader,
@@ -270,7 +245,7 @@ impl Engine {
                 "Syntax time budget exceeded; showing plain text"
             );
             ensure!(
-                offset - begin <= CONTEXT_LIMIT,
+                offset - begin <= CONTEXT_LIMIT as u64,
                 "Syntax context exceeds 8 MiB; showing plain text"
             );
             if !self.reader.line(&mut decoded, LINE_LIMIT)? {
@@ -335,7 +310,7 @@ impl Engine {
                         highlight: highlight.clone(),
                         parse: parse.clone(),
                     });
-                    while self.checkpoints.len() > 127 {
+                    while self.checkpoints.len() > CHECKPOINT_LIMIT {
                         self.checkpoints.pop_front();
                     }
                 }

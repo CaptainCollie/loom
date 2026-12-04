@@ -52,13 +52,18 @@ impl Catalog {
                     }
                 }
             })?;
+        let theme = if selection == Selection::Disabled {
+            None
+        } else {
+            Some(themes::builtin())
+        };
         let mut catalog = Self {
             requests,
             results,
             generation,
             directory,
             selection,
-            theme: Some(themes::builtin()),
+            theme,
             restoring: true,
             warning: error.clone(),
         };
@@ -149,6 +154,8 @@ impl App {
                 }
                 if let Mode::Read(reader) = &mut self.mode {
                     reader.viewer.set_syntax_theme(catalog.theme.clone());
+                } else if let Mode::Edit(editing) = &mut self.mode {
+                    editing.highlighting.set_theme(catalog.theme.clone());
                 }
             }
             if let Mode::Read(reader) = &mut self.mode
@@ -172,6 +179,12 @@ impl App {
         {
             changed = true;
             reader.viewer.message = Some(warning);
+        }
+        if let Mode::Edit(editing) = &mut self.mode
+            && let Some(warning) = catalog.warning.take()
+        {
+            editing.highlighting.notice = Some(warning);
+            changed = true;
         }
         changed
     }

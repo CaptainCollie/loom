@@ -15,6 +15,7 @@ const READ_HINTS: &[(&str, &str)] = &[
     ("Left/Right", "scroll"),
     ("PgUp/PgDn", "page"),
     ("Home/End", "first/last"),
+    ("i", "edit"),
     ("g", "go to line"),
     ("/", "search"),
     ("n/N", "next/previous change"),
@@ -29,6 +30,7 @@ const SEARCH_HINTS: &[(&str, &str)] = &[
     ("Left/Right", "scroll"),
     ("PgUp/PgDn", "page"),
     ("Home/End", "first/last"),
+    ("i", "edit"),
     ("g", "go to line"),
     ("/", "search"),
     ("n/N", "next/previous match"),
@@ -134,10 +136,16 @@ impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let hints = self.key_hints(frame.area().width);
         let [header_area, content_area, footer_area] = self.screen_layout(frame.area());
-        frame.render_widget(Line::from("loom".cyan().bold()).centered(), header_area);
+        let header = match &self.error {
+            Some(error) => Line::from(error.as_str()).red(),
+            None => Line::from("loom".cyan().bold()).centered(),
+        };
+        frame.render_widget(header, header_area);
         frame.render_widget(Paragraph::new(hints), footer_area);
 
-        if matches!(&self.mode, Mode::Read(_)) {
+        if matches!(&self.mode, Mode::Edit(_)) {
+            self.draw_editor(frame, content_area);
+        } else if matches!(&self.mode, Mode::Read(_)) {
             self.draw_reader(frame, content_area);
             self.draw_syntax_picker(frame, content_area);
         } else if matches!(self.mode, Mode::Search) {
@@ -301,7 +309,18 @@ impl App {
 
     fn key_hints(&self, width: u16) -> Vec<Line<'static>> {
         let actions: &[(&str, &str)] = match &self.mode {
+            Mode::Edit(_) => &[
+                ("Ctrl+S", "save"),
+                ("Esc", "save/back"),
+                ("Ctrl+Z/Y", "undo/redo"),
+                ("Shift+arrows", "select"),
+                ("Ctrl+A", "select all"),
+                ("Ctrl+C/X/V", "copy/cut/paste"),
+                ("Ctrl+R", "reload"),
+                ("Ctrl+Q", "save/quit"),
+            ],
             Mode::Navigation => &[
+                ("i", "edit"),
                 ("r", "full size"),
                 ("Esc", "cancel size"),
                 ("Up/Down", "move"),

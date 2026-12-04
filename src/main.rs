@@ -3,6 +3,7 @@ use std::{path::Path, process};
 use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command, crate_description, crate_version};
 
+mod editor;
 mod file_metadata;
 mod files;
 mod git;

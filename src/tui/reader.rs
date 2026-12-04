@@ -605,14 +605,7 @@ impl App {
         frame.render_widget(block, area);
         let palette = reader.viewer.syntax_theme.as_deref();
         let background = palette.map(crate::syntax::background);
-        let base_style = palette.map_or(Style::default(), |theme| {
-            let bg = crate::syntax::background(theme);
-            let mut style = Style::default().bg(crate::syntax::rgb(bg, bg));
-            if let Some(fg) = theme.settings.foreground {
-                style = style.fg(crate::syntax::rgb(fg, bg));
-            }
-            style
-        });
+        let base_style = crate::syntax::base_style(palette);
         frame.render_widget(Block::default().style(base_style), inner);
         // Keep the page stable when opening or closing a command prompt.
         let [text_area, prompt_area] =
