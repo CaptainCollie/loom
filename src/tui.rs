@@ -5,6 +5,7 @@ mod file_refresh;
 mod folder_icons;
 mod icons;
 mod input;
+pub(crate) mod navigation;
 mod preferences;
 mod reader;
 mod search;
@@ -36,6 +37,7 @@ use tree::TreeState;
 #[derive(Debug)]
 pub(crate) struct App {
     base_dir: PathBuf,
+    navigation: navigation::Navigation,
     tree: TreeState,
     file_ops: file_ops::FileOps,
     selection_after_refresh: Option<PathBuf>,
@@ -67,6 +69,9 @@ pub(crate) struct App {
 #[derive(Debug)]
 enum Mode {
     Navigation,
+    ChangeRoot {
+        input: TextInput,
+    },
     Search,
     Rename {
         path: PathBuf,
@@ -110,6 +115,7 @@ impl App {
             file_ops: file_ops::FileOps::default(),
             selection_after_refresh: None,
             base_dir,
+            navigation: navigation::Navigation::default(),
             mode: Mode::Navigation,
             exit: false,
             error: themes.warning,
@@ -169,7 +175,13 @@ impl App {
                                 && let Mode::Edit(editing) = &mut self.mode {
                                 editing.paste(text);
                             } else if let crossterm::event::Event::Paste(text) = &event
-                                && (matches!(self.mode, Mode::Create { .. } | Mode::Rename { .. } | Mode::Search)
+                                && matches!(self.mode, Mode::ChangeRoot { .. }) {
+                                if !self.navigation.busy() && let Mode::ChangeRoot { input } = &mut self.mode {
+                                    let value: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                                    input.insert_text(&value);
+                                }
+                            } else if let crossterm::event::Event::Paste(text) = &event
+                                && (matches!(self.mode, Mode::Create { .. } | Mode::Rename { .. } | Mode::ChangeRoot { .. } | Mode::Search)
                                     || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some())) {
                                 for ch in text.chars().filter(|ch| !ch.is_control()) {
                                     self.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), Rect::default());
@@ -190,6 +202,7 @@ impl App {
                     }
                 }
                 _ = bg_interval.tick() => {
+                    dirty |= self.poll_navigation().await;
                     dirty |= self.poll_editor().await;
                     dirty |= self.poll_external();
                     dirty |= self.poll_reader();
@@ -317,6 +330,7 @@ impl App {
     }
 
     pub(crate) async fn shutdown_background(&mut self) -> anyhow::Result<()> {
+        let navigation_result = self.navigation.shutdown().await;
         let editor_result = self.shutdown_editor().await;
         let paste_result =
             crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
@@ -347,6 +361,7 @@ impl App {
             .and(size_result)
             .and(tree_result)
             .and(operation_result)?;
+        navigation_result?;
         editor_result?;
         paste_result?;
         search_result?;
@@ -393,7 +408,7 @@ impl App {
         }
         let text_input = (matches!(
             self.mode,
-            Mode::Create { .. } | Mode::Rename { .. } | Mode::Search
+            Mode::Create { .. } | Mode::Rename { .. } | Mode::ChangeRoot { .. } | Mode::Search
         ) || matches!(&self.mode, Mode::Read(reader) if reader.prompt.is_some()))
             && matches!(key_event.code, KeyCode::Char(ch) if !ch.is_control())
             && (!key_event
@@ -429,7 +444,7 @@ impl App {
                     | KeyCode::Enter
                     | KeyCode::F(2)
             ),
-            Mode::Create { .. } | Mode::Rename { .. } => matches!(
+            Mode::Create { .. } | Mode::Rename { .. } | Mode::ChangeRoot { .. } => matches!(
                 key_event.code,
                 KeyCode::Char(_)
                     | KeyCode::Backspace
@@ -453,6 +468,7 @@ impl App {
         }
         match &self.mode {
             Mode::Navigation => self.handle_navigation_key(key_event),
+            Mode::ChangeRoot { .. } => self.handle_root_key(key_event),
             Mode::Create { .. } => self.handle_create_key(key_event),
             Mode::Rename { .. } => self.handle_rename_key(key_event),
             Mode::ConfirmDelete { .. } => self.handle_delete_key(key_event, screen),
@@ -465,6 +481,30 @@ impl App {
 
     fn handle_navigation_key(&mut self, key_event: KeyEvent) {
         match key_event.code {
+            KeyCode::Char('g') => self.begin_root_prompt(),
+            KeyCode::Char('u') => {
+                if let Some(parent) = self.base_dir.parent() {
+                    self.open_root(parent.to_owned(), Some(self.base_dir.clone()));
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(entry) = self.selected_entry()
+                    && entry.is_dir
+                    && !entry.origin.is_virtual()
+                {
+                    self.open_root(entry.path.clone(), None);
+                }
+            }
+            KeyCode::Char('h') => {
+                self.navigation.filters.hidden = !self.navigation.filters.hidden;
+                self.navigation.reveal = None;
+                self.rebuild_visible();
+            }
+            KeyCode::Char('I') => {
+                self.navigation.filters.ignored = !self.navigation.filters.ignored;
+                self.navigation.reveal = None;
+                self.rebuild_visible();
+            }
             KeyCode::Char('/') => self.begin_search(crate::search::Kind::Files),
             KeyCode::Char('r') => {
                 self.sync_sizes();
@@ -728,6 +768,7 @@ impl App {
     }
 
     fn exit(&mut self) {
+        self.navigation.cancel();
         if let Mode::Edit(editing) = &mut self.mode {
             editing.request_close(true);
             return;

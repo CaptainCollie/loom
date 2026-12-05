@@ -2272,6 +2272,7 @@ dependencies = [
  "crossterm",
  "devicons",
  "dirs",
+ "dunce",
  "encoding_rs",
  "futures-util",
  "gix",

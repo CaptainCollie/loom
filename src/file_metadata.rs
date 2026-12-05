@@ -91,3 +91,22 @@ pub(crate) fn kind(metadata: &Metadata) -> Kind {
 pub(crate) fn regular(metadata: &Metadata) -> bool {
     kind(metadata) == Kind::File
 }
+
+pub(crate) fn hidden(path: &Path, metadata: Option<&Metadata>) -> bool {
+    if path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.is_some_and(|metadata| metadata.file_attributes() & 0x2 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}

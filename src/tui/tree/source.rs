@@ -35,6 +35,7 @@ pub(super) struct DirectoryEntry {
     pub name: OsString,
     pub is_dir: bool,
     pub origin: EntryOrigin,
+    pub hidden: bool,
 }
 
 pub(super) struct TreeSource<'a> {
@@ -96,6 +97,7 @@ impl<'a> TreeSource<'a> {
                             name: component.as_os_str().to_owned(),
                             is_dir,
                             origin: EntryOrigin::Git(mode),
+                            hidden: crate::file_metadata::hidden(&current, None),
                         });
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -143,6 +145,7 @@ impl<'a> TreeSource<'a> {
                     let metadata = entry.metadata()?;
                     present.insert(self.key(&path).into_owned());
                     entries.push(DirectoryEntry {
+                        hidden: crate::file_metadata::hidden(&path, Some(&metadata)),
                         size_hint: super::super::sizes::Hint::from_metadata(&metadata),
                         path,
                         name: entry.file_name(),

@@ -1,4 +1,7 @@
-use std::{path::Path, process};
+use std::{
+    path::{Path, PathBuf},
+    process,
+};
 
 use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command, crate_description, crate_version};
@@ -29,10 +32,15 @@ fn create_structure<P: AsRef<Path>>(base_dir: P, pattern: &str, dry_run: bool) -
 
 async fn run(matches: &ArgMatches) -> Result<()> {
     let dry_run = matches.get_flag("dry-run");
+    let directory = matches
+        .get_one::<PathBuf>("directory")
+        .map_or_else(std::env::current_dir, |path| Ok(path.clone()))?;
     if let Some(pattern) = matches.get_one::<String>("pattern") {
-        create_structure(".", pattern, dry_run)?;
+        let directory = directory.canonicalize()?;
+        anyhow::ensure!(directory.is_dir(), "--directory must name a directory");
+        create_structure(&directory, pattern, dry_run)?;
     } else {
-        let mut app = tui::App::new(std::env::current_dir()?)?;
+        let mut app = tui::App::new(tui::navigation::resolve_directory(&directory)?)?;
         let mut terminal = ratatui::init();
         let result = app.run(&mut terminal).await;
         ratatui::restore();
@@ -51,6 +59,13 @@ async fn main() {
         .about(crate_description!())
         .arg(
             Arg::new("pattern").help("Structure pattern, e.g. 'dir/{file1, file2, dir 2/{file3}}'"),
+        )
+        .arg(
+            Arg::new("directory")
+                .short('C')
+                .long("directory")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Open this directory, or create the structure inside it"),
         )
         .arg(
             Arg::new("dry-run")

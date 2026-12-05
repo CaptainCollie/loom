@@ -22,6 +22,8 @@ pub(super) struct Request {
     pub theme: Arc<IconTheme>,
     pub previous: Arc<[TreeEntry]>,
     pub generation: u64,
+    pub filters: super::super::navigation::Filters,
+    pub reveal: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -156,7 +158,7 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Update> {
     if request.expanded.contains(&request.base) {
         let source = TreeSource::new(&request.base, git, cancelled)?;
         let mut pending = Vec::new();
-        let children = source.entries(&request.base, cancelled)?;
+        let children = filtered(source.entries(&request.base, cancelled)?, &request);
         let count = children.len();
         for (index, child) in children.into_iter().enumerate().rev() {
             pending.push((child, String::new(), index + 1 == count));
@@ -183,7 +185,7 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Update> {
             entries.push(entry);
             if child.is_dir && expanded {
                 let children = match source.entries(&child.path, cancelled) {
-                    Ok(children) => children,
+                    Ok(children) => filtered(children, &request),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
                     Err(error) => {
                         let message = format!("Cannot read '{}': {error}", child.path.display());
@@ -232,4 +234,28 @@ fn build(request: Request, cancelled: &AtomicBool) -> io::Result<Update> {
         }),
         warning,
     })
+}
+
+fn filtered(
+    mut entries: Vec<super::source::DirectoryEntry>,
+    request: &Request,
+) -> Vec<super::source::DirectoryEntry> {
+    entries.retain(|entry| {
+        let revealed = request.reveal.as_ref().is_some_and(|path| {
+            if let Some(git) = &request.git {
+                git.path_key(path)
+                    .starts_with(git.path_key(&entry.path).as_ref())
+            } else {
+                path.starts_with(&entry.path)
+            }
+        });
+        revealed
+            || (request.filters.hidden || !entry.hidden)
+                && (request.filters.ignored
+                    || !request
+                        .git
+                        .as_ref()
+                        .is_some_and(|git| git.summary_for(&entry.path, entry.is_dir).ignored))
+    });
+    entries
 }

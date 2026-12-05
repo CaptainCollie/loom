@@ -112,6 +112,8 @@ impl App {
             theme: Arc::clone(&self.icon_theme),
             previous: Arc::clone(&self.tree.visible),
             generation: self.tree.generation,
+            filters: self.navigation.filters,
+            reveal: self.navigation.reveal.clone(),
         });
     }
     pub(super) fn refresh_tree(&mut self) {

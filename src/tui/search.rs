@@ -189,6 +189,7 @@ impl App {
         };
         self.mode = Mode::Navigation;
         if let Some(path) = selected {
+            self.navigation.reveal = Some(path.clone());
             for parent in path
                 .ancestors()
                 .skip(1)

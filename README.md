@@ -4,6 +4,26 @@
 
 ## WORK IN PROGRESS
 
+### Navigate directories
+
+Run `loom --directory <path>` (or `loom -C <path>`) to browse a directory.
+The positional argument keeps its original meaning as a structure pattern:
+`loom -C <path> 'src/{main.rs,lib.rs}'` creates it inside that directory, and
+`--dry-run` previews creation as before. Paths can contain spaces.
+
+In the tree, `g` opens a directory-path prompt (relative to the current root or
+absolute), `o` makes the selected directory the root, and `u` goes to the parent.
+The previous root is selected after moving to its parent. Esc cancels the prompt
+or directory check; an invalid/inaccessible path leaves the current root intact.
+
+`h` toggles hidden entries (dot names, plus the hidden attribute on Windows);
+`I` toggles Git-ignored entries. Both are shown by default for compatibility and
+their states appear in the tree header. Filters are for the tree: project search
+keeps its existing scope. Explicitly revealing a search result or the previous
+root keeps that path and its ancestors visible as a `[revealed]` exception.
+Changing a visibility toggle clears that exception. Themes and visibility choices survive root
+changes; root-bound search, Git and size jobs are cancelled and rebuilt.
+
 ### Create a structure
 
 Press `s`, enter a structure pattern, and expand the new directories.

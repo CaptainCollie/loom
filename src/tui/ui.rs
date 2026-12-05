@@ -152,7 +152,7 @@ impl App {
             self.draw_search(frame, content_area);
         } else {
             let input_height = match &self.mode {
-                Mode::Create { .. } | Mode::Rename { .. } => 4,
+                Mode::Create { .. } | Mode::Rename { .. } | Mode::ChangeRoot { .. } => 4,
                 _ => 0,
             };
 
@@ -168,7 +168,29 @@ impl App {
     }
 
     pub(super) fn draw_tree(&mut self, frame: &mut Frame, tree_area: Rect) {
-        let mut block = Block::bordered().title(self.base_dir.display().to_string());
+        let mut block = Block::bordered()
+            .title(self.base_dir.display().to_string())
+            .title_top(
+                Line::raw(format!(
+                    " hidden:{} ignored:{}{} ",
+                    if self.navigation.filters.hidden {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.navigation.filters.ignored {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.navigation.reveal.is_some() {
+                        " [revealed]"
+                    } else {
+                        ""
+                    }
+                ))
+                .right_aligned(),
+            );
         let highlight_symbol = "> ";
         let width =
             usize::from(block.inner(tree_area).width).saturating_sub(highlight_symbol.width());
@@ -242,6 +264,7 @@ impl App {
                 };
                 (title, input, directory.as_path())
             }
+            Mode::ChangeRoot { input } => (" Open directory ", input, self.base_dir.as_path()),
             Mode::Rename { path, input } => {
                 (" Rename ", input, path.parent().unwrap_or(&self.base_dir))
             }
@@ -331,7 +354,19 @@ impl App {
                 ("Ctrl+R", "reload"),
                 ("Ctrl+Q", "save/quit"),
             ],
+            Mode::ChangeRoot { .. } if self.navigation.busy() => BUSY_HINTS,
+            Mode::ChangeRoot { .. } => &[
+                ("Enter", "open"),
+                ("Esc", "cancel"),
+                ("Left/Right", "cursor"),
+                ("Ctrl+C", "quit"),
+            ],
             Mode::Navigation => &[
+                ("g", "directory"),
+                ("o", "open root"),
+                ("u", "parent"),
+                ("h", "hidden"),
+                ("I", "ignored"),
                 ("i", "edit"),
                 ("r", "full size"),
                 ("Esc", "cancel size"),
