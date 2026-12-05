@@ -62,18 +62,59 @@ pub(super) struct Editing {
     blocked: bool,
     height: usize,
     line: u64,
+    recovery: Option<crate::editor::recovery::Client>,
+    recovery_notice: Option<String>,
+    recovery_due: Instant,
+    recovery_key: Option<(u64, u64)>,
+    recovery_close: Option<u64>,
+    recovery_source: Option<crate::editor::recovery::Draft>,
+    recovery_removal: Option<JoinHandle<io::Result<()>>>,
     pub(super) search: search::Panel,
     pub(super) highlighting: crate::syntax::edit::Highlighting,
 }
 
 impl Editing {
+    fn recovery_snapshot(&self, dirty: bool) -> Option<crate::editor::recovery::Snapshot> {
+        let document = self.document.as_ref()?;
+        Some(crate::editor::recovery::Snapshot {
+            path: self.path.clone(),
+            text: document.text().clone(),
+            format: document.format,
+            version: document.version,
+            newline: document.newline,
+            revision: document.revision(),
+            dirty,
+        })
+    }
+    fn retire_recovery_source(&mut self) {
+        if let Some(draft) = self.recovery_source.take() {
+            self.recovery_removal = Some(tokio::task::spawn_blocking(move || draft.discard()));
+        }
+    }
+    fn discard_recovery(&mut self) {
+        if let Some(snapshot) = self.recovery_snapshot(false)
+            && let Some(client) = &mut self.recovery
+        {
+            self.recovery_close = Some(client.submit(snapshot));
+        }
+        self.recovery_key = None;
+        self.retire_recovery_source();
+    }
     fn new(
         path: PathBuf,
         line: u64,
         return_mode: Mode,
         theme: Option<Arc<syntect::highlighting::Theme>>,
+        restored: Option<(
+            crate::editor::recovery::Draft,
+            crate::editor::storage::Loaded,
+        )>,
     ) -> Self {
         let highlighting = crate::syntax::edit::Highlighting::new(path.clone(), theme);
+        let (recovery, recovery_notice) = match crate::editor::recovery::Client::start() {
+            Ok(client) => (Some(client), None),
+            Err(error) => (None, Some(format!("Recovery unavailable: {error}"))),
+        };
         let mut editing = Self {
             path,
             line,
@@ -95,8 +136,29 @@ impl Editing {
             height: 1,
             highlighting,
             search: search::Panel::default(),
+            recovery,
+            recovery_notice,
+            recovery_due: Instant::now(),
+            recovery_key: None,
+            recovery_close: None,
+            recovery_source: None,
+            recovery_removal: None,
         };
-        editing.load();
+        if let Some((draft, loaded)) = restored {
+            let mut document = Document::new(
+                loaded.text,
+                loaded.version,
+                loaded.format,
+                loaded.newline,
+                line,
+            );
+            document.mark_unsaved();
+            editing.document = Some(document);
+            editing.recovery_source = Some(draft);
+            editing.next_save = Instant::now() + std::time::Duration::from_secs(1);
+        } else {
+            editing.load();
+        }
         editing
     }
 
@@ -217,11 +279,21 @@ impl App {
         if let Some(task) = editing.check.take() {
             let _ = task.await;
         }
+        let mut failure = None;
         if let Some(job) = editing.save.take() {
-            let version = job.task.await.map_err(io::Error::other)??;
-            if let Some(document) = &mut editing.document {
-                document.version = version;
-                document.saved_revision = job.revision;
+            match job
+                .task
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+            {
+                Ok(version) => {
+                    if let Some(document) = &mut editing.document {
+                        document.version = version;
+                        document.saved_revision = job.revision;
+                    }
+                }
+                Err(error) => failure = Some(error),
             }
         }
         if let Some(document) = &editing.document
@@ -231,11 +303,75 @@ impl App {
             let text = document.text().clone();
             let format = document.format;
             let version = document.version;
-            tokio::task::spawn_blocking(move || storage::save(&path, &text, format, version))
+            match tokio::task::spawn_blocking(move || storage::save(&path, &text, format, version))
                 .await
-                .map_err(io::Error::other)??;
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+            {
+                Ok(version) => {
+                    if let Some(document) = &mut editing.document {
+                        document.version = version;
+                        document.saved_revision = document.revision();
+                    }
+                }
+                Err(error) => failure = Some(error),
+            }
         }
-        Ok(())
+        if let Some(snapshot) =
+            editing.recovery_snapshot(editing.document.as_ref().is_some_and(Document::dirty))
+            && let Some(client) = editing.recovery.take()
+            && let Err(error) = tokio::task::spawn_blocking(move || client.finish(snapshot))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+        {
+            failure = Some(error);
+        }
+        if editing
+            .document
+            .as_ref()
+            .is_some_and(|document| !document.dirty())
+        {
+            editing.retire_recovery_source();
+        }
+        if let Some(task) = editing.recovery_removal.take()
+            && let Err(error) = task
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+        {
+            failure = Some(error);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn open_recovered(
+        &mut self,
+        draft: crate::editor::recovery::Draft,
+        loaded: storage::Loaded,
+        path: PathBuf,
+    ) {
+        self.ensure_syntax_catalog();
+        let theme = self.syntax_catalog.as_ref().map_or_else(
+            || Some(crate::syntax::themes::builtin()),
+            |catalog| catalog.theme.clone(),
+        );
+        self.navigation.reveal = Some(path.clone());
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|path| path.starts_with(&self.base_dir))
+        {
+            std::sync::Arc::make_mut(&mut self.tree.expanded).insert(parent.to_owned());
+        }
+        self.selection_after_refresh = Some(path.clone());
+        self.mode = Mode::Edit(Box::new(Editing::new(
+            path,
+            1,
+            Mode::Navigation,
+            theme,
+            Some((draft, loaded)),
+        )));
     }
 
     pub(super) fn begin_editing(&mut self) {
@@ -296,7 +432,7 @@ impl App {
                 self.editor_autosave = settings.autosave;
                 self.cancel_reader_jobs();
                 let previous = std::mem::replace(&mut self.mode, Mode::Navigation);
-                self.mode = Mode::Edit(Box::new(Editing::new(path, line, previous, theme)));
+                self.mode = Mode::Edit(Box::new(Editing::new(path, line, previous, theme, None)));
             }
             Editor::External {
                 program,
@@ -343,6 +479,7 @@ impl App {
                 (Prompt::Reload, KeyCode::Char('r'))
                     if editing.save.is_none() && editing.check.is_none() =>
                 {
+                    editing.discard_recovery();
                     editing.document = None;
                     editing.prompt = None;
                     editing.closing = None;
@@ -465,6 +602,7 @@ impl App {
             changed = true;
             match task.await {
                 Ok(Ok(loaded)) => {
+                    editing.recovery_close = None;
                     editing.document = Some(Document::new(
                         loaded.text,
                         loaded.version,
@@ -504,6 +642,7 @@ impl App {
                         document.version = version;
                         document.saved_revision = job.revision;
                     }
+                    editing.retire_recovery_source();
                     saved = Some(editing.path.clone());
                     editing.message = None;
                 }
@@ -574,6 +713,41 @@ impl App {
                 .highlighting
                 .poll(document.text(), document.revision());
         }
+        if let Some(client) = &mut editing.recovery {
+            changed |= client.poll();
+        }
+        if editing
+            .recovery_removal
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && let Some(task) = editing.recovery_removal.take()
+        {
+            match task.await {
+                Ok(Ok(())) => {}
+                result => editing.recovery_notice = Some(job_error(result)),
+            }
+            changed = true;
+        }
+        if Instant::now() >= editing.recovery_due || saved.is_some() {
+            editing.recovery_due = Instant::now() + std::time::Duration::from_secs(1);
+            if let Some(document) = &editing.document {
+                let key = (document.revision(), document.saved_revision);
+                if (editing.recovery_key != Some(key)
+                    || editing
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|client| client.notice.is_some()))
+                    && (document.dirty() || editing.recovery_key.is_some())
+                {
+                    if let Some(snapshot) = editing.recovery_snapshot(document.dirty())
+                        && let Some(client) = &mut editing.recovery
+                    {
+                        client.submit(snapshot);
+                    }
+                    editing.recovery_key = Some(key);
+                }
+            }
+        }
         let close = editing.closing.filter(|_| {
             editing.loading.is_none()
                 && editing.save.is_none()
@@ -584,6 +758,26 @@ impl App {
                     .as_ref()
                     .is_none_or(|document| !document.dirty())
         });
+        let close = if close.is_some() {
+            editing.retire_recovery_source();
+            if editing.recovery_close.is_none()
+                && let Some(snapshot) = editing.recovery_snapshot(false)
+                && let Some(client) = &mut editing.recovery
+            {
+                editing.recovery_close = Some(client.submit(snapshot));
+            }
+            close.filter(|_| {
+                editing.recovery_removal.is_none()
+                    && editing.recovery_close.is_none_or(|id| {
+                        editing
+                            .recovery
+                            .as_ref()
+                            .is_none_or(|client| client.finished(id))
+                    })
+            })
+        } else {
+            None
+        };
         if let Some(path) = saved {
             self.sizes.notify_changed(&path);
             self.require_git_refresh();
@@ -600,6 +794,12 @@ impl App {
         let Mode::Edit(editing) = std::mem::replace(&mut self.mode, Mode::Navigation) else {
             return;
         };
+        let recovery_notice = editing.recovery_notice.clone().or_else(|| {
+            editing
+                .recovery
+                .as_ref()
+                .and_then(|client| client.notice.clone())
+        });
         let theme = editing.highlighting.theme();
         self.mode = *editing.return_mode;
         if let Mode::Read(reader) = &mut self.mode {
@@ -612,6 +812,10 @@ impl App {
             }
             reader.reset_diff();
         }
+        if let Some(notice) = recovery_notice {
+            self.error = Some(notice);
+        }
+        self.recovery.refresh(self.base_dir.clone());
         self.request_file_refresh();
         self.require_git_refresh();
         self.refresh_tree();
@@ -837,6 +1041,11 @@ impl App {
             let message = editing
                 .message
                 .as_deref()
+                .or(editing.recovery_notice.as_deref())
+                .or(editing
+                    .recovery
+                    .as_ref()
+                    .and_then(|client| client.notice.as_deref()))
                 .or(editing.highlighting.notice.as_deref())
                 .unwrap_or("");
             frame.render_widget(

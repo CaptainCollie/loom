@@ -138,12 +138,20 @@ impl App {
         let [header_area, content_area, footer_area] = self.screen_layout(frame.area());
         let header = match &self.error {
             Some(error) => Line::from(error.as_str()).red(),
+            None if self.recovery.count() > 0 => Line::from(format!(
+                "loom | {} recovery drafts (R)",
+                self.recovery.count()
+            ))
+            .yellow()
+            .centered(),
             None => Line::from("loom".cyan().bold()).centered(),
         };
         frame.render_widget(header, header_area);
         frame.render_widget(Paragraph::new(hints), footer_area);
 
-        if matches!(&self.mode, Mode::Edit(_)) {
+        if matches!(self.mode, Mode::Recovery) {
+            self.draw_recovery(frame, content_area);
+        } else if matches!(&self.mode, Mode::Edit(_)) {
             self.draw_editor(frame, content_area);
         } else if matches!(&self.mode, Mode::Read(_)) {
             self.draw_reader(frame, content_area);
@@ -361,7 +369,16 @@ impl App {
                 ("Left/Right", "cursor"),
                 ("Ctrl+C", "quit"),
             ],
+            Mode::Recovery => &[
+                ("Up/Down", "select"),
+                ("Enter", "restore"),
+                ("e", "export"),
+                ("Delete", "discard"),
+                ("Esc", "back"),
+                ("Ctrl+C", "quit"),
+            ],
             Mode::Navigation => &[
+                ("R", "recover"),
                 ("g", "directory"),
                 ("o", "open root"),
                 ("u", "parent"),

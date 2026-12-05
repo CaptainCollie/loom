@@ -37,7 +37,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 /// A metadata marker for detecting changes, not a content identity guarantee.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileVersion {
     pub length: u64,
     pub modified: Option<SystemTime>,

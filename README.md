@@ -69,7 +69,24 @@ the viewer before entering the editor.
 Changes are saved to the original file every second. `Ctrl+S` saves immediately;
 `Esc` saves and returns, and `Ctrl+Q` saves and quits loom. These exit actions save
 even when periodic autosave is disabled. A failed save keeps the buffer open and
-offers retry, discard, or cancel. There is no crash-recovery journal yet.
+offers retry, discard, or cancel.
+
+A background recovery journal checkpoints unsaved changes about once a second.
+It creates no copy when opening a file; after the first dirty checkpoint it records
+only changed text, with periodic compaction. A crash can lose changes since the
+last completed checkpoint. Normal saves and explicit discards remove the journal.
+
+After an interrupted session loom offers recovery for files under the current
+root; press `R` in the tree to reopen the list. Enter restores a draft only when
+the original is unchanged, then normal autosave applies. If the original changed
+or disappeared, `e` exports a new UTF-8 copy without overwriting existing files.
+Delete discards a journal after confirmation. Journals used by another live loom
+session are skipped; incomplete or corrupt trailing records are ignored.
+
+Recovery uses the local application data directory (`loom/recovery`); set
+`LOOM_RECOVERY_DIR` to choose another location. Journals contain file contents and
+native paths. On Unix, newly created recovery directories/files use 0700/0600.
+Keep this directory private. Recovery errors are displayed in the editor.
 
 Use arrows, Home/End, PageUp/PageDown, and Ctrl+Home/End to navigate. Shift extends
 the selection; Ctrl+A selects all. Ctrl+C/X/V use loom's internal clipboard

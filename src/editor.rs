@@ -1,4 +1,5 @@
 pub(crate) mod config;
+pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod storage;
 
@@ -82,6 +83,10 @@ impl Document {
     pub fn revision(&self) -> u64 {
         self.state.revision
     }
+    pub fn mark_unsaved(&mut self) {
+        self.saved_revision = u64::MAX;
+    }
+
     pub fn dirty(&self) -> bool {
         self.revision() != self.saved_revision
     }

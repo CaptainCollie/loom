@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 const SAMPLE: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Encoding {
     #[default]
     Utf8,
@@ -75,7 +75,7 @@ impl<W: Write> Writer<W> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Format {
     pub encoding: Encoding,
     pub bom: u8,

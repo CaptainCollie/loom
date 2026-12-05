@@ -15,7 +15,7 @@ use crate::{
 #[cfg(unix)]
 mod access;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Version {
     metadata: FileVersion,
     #[cfg(windows)]
@@ -237,12 +237,12 @@ pub(crate) fn save(
 }
 
 #[cfg(unix)]
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(windows)]
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();

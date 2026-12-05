@@ -8,6 +8,7 @@ mod input;
 pub(crate) mod navigation;
 mod preferences;
 mod reader;
+mod recovery;
 mod search;
 mod sizes;
 mod svg_color;
@@ -38,6 +39,7 @@ use tree::TreeState;
 pub(crate) struct App {
     base_dir: PathBuf,
     navigation: navigation::Navigation,
+    recovery: recovery::Catalog,
     tree: TreeState,
     file_ops: file_ops::FileOps,
     selection_after_refresh: Option<PathBuf>,
@@ -69,6 +71,7 @@ pub(crate) struct App {
 #[derive(Debug)]
 enum Mode {
     Navigation,
+    Recovery,
     ChangeRoot {
         input: TextInput,
     },
@@ -116,6 +119,7 @@ impl App {
             selection_after_refresh: None,
             base_dir,
             navigation: navigation::Navigation::default(),
+            recovery: recovery::Catalog::default(),
             mode: Mode::Navigation,
             exit: false,
             error: themes.warning,
@@ -141,6 +145,7 @@ impl App {
             external_jobs: tokio::task::JoinSet::new(),
         };
         app.rebuild_visible();
+        app.recovery.refresh(app.base_dir.clone());
         Ok(app)
     }
 
@@ -204,6 +209,7 @@ impl App {
                 _ = bg_interval.tick() => {
                     dirty |= self.poll_navigation().await;
                     dirty |= self.poll_editor().await;
+                    dirty |= self.poll_recovery().await;
                     dirty |= self.poll_external();
                     dirty |= self.poll_reader();
                     dirty |= self.poll_themes();
@@ -330,6 +336,7 @@ impl App {
     }
 
     pub(crate) async fn shutdown_background(&mut self) -> anyhow::Result<()> {
+        let recovery_result = self.recovery.shutdown().await;
         let navigation_result = self.navigation.shutdown().await;
         let editor_result = self.shutdown_editor().await;
         let paste_result =
@@ -361,6 +368,7 @@ impl App {
             .and(size_result)
             .and(tree_result)
             .and(operation_result)?;
+        recovery_result?;
         navigation_result?;
         editor_result?;
         paste_result?;
@@ -461,13 +469,14 @@ impl App {
                 matches!(key_event.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
             }
             Mode::Edit(_) | Mode::ThemePicker(_) => false,
-            Mode::Search => false,
+            Mode::Recovery | Mode::Search => false,
         };
         if acknowledges_error {
             self.error = None;
         }
         match &self.mode {
             Mode::Navigation => self.handle_navigation_key(key_event),
+            Mode::Recovery => self.handle_recovery_key(key_event),
             Mode::ChangeRoot { .. } => self.handle_root_key(key_event),
             Mode::Create { .. } => self.handle_create_key(key_event),
             Mode::Rename { .. } => self.handle_rename_key(key_event),
@@ -481,6 +490,7 @@ impl App {
 
     fn handle_navigation_key(&mut self, key_event: KeyEvent) {
         match key_event.code {
+            KeyCode::Char('R') => self.open_recovery(),
             KeyCode::Char('g') => self.begin_root_prompt(),
             KeyCode::Char('u') => {
                 if let Some(parent) = self.base_dir.parent() {
@@ -769,6 +779,7 @@ impl App {
 
     fn exit(&mut self) {
         self.navigation.cancel();
+        self.recovery.cancel();
         if let Mode::Edit(editing) = &mut self.mode {
             editing.request_close(true);
             return;

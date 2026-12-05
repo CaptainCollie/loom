@@ -2269,6 +2269,7 @@ dependencies = [
  "anyhow",
  "chardet",
  "clap",
+ "crc32fast",
  "crossterm",
  "devicons",
  "dirs",
