@@ -155,7 +155,6 @@ impl Editing {
             document.mark_unsaved();
             editing.document = Some(document);
             editing.recovery_source = Some(draft);
-            editing.next_save = Instant::now() + std::time::Duration::from_secs(1);
         } else {
             editing.load();
         }
@@ -351,6 +350,20 @@ impl App {
         loaded: storage::Loaded,
         path: PathBuf,
     ) {
+        let config_dir = self
+            .theme_store
+            .directory()
+            .parent()
+            .unwrap_or(self.theme_store.directory());
+        match Config::load(config_dir) {
+            Ok(config) => self.editor_autosave = config.autosave,
+            Err(error) => {
+                self.error = Some(format!(
+                    "Cannot restore with invalid editor settings: {error:#}"
+                ));
+                return;
+            }
+        }
         self.ensure_syntax_catalog();
         let theme = self.syntax_catalog.as_ref().map_or_else(
             || Some(crate::syntax::themes::builtin()),
@@ -365,13 +378,9 @@ impl App {
             std::sync::Arc::make_mut(&mut self.tree.expanded).insert(parent.to_owned());
         }
         self.selection_after_refresh = Some(path.clone());
-        self.mode = Mode::Edit(Box::new(Editing::new(
-            path,
-            1,
-            Mode::Navigation,
-            theme,
-            Some((draft, loaded)),
-        )));
+        let mut editing = Editing::new(path, 1, Mode::Navigation, theme, Some((draft, loaded)));
+        editing.next_save = Instant::now() + self.editor_autosave.interval();
+        self.mode = Mode::Edit(Box::new(editing));
     }
 
     pub(super) fn begin_editing(&mut self) {
