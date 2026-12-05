@@ -10,6 +10,7 @@ mod preferences;
 mod reader;
 mod recovery;
 mod search;
+mod selection;
 mod sizes;
 mod svg_color;
 mod syntax_picker;
@@ -42,6 +43,7 @@ pub(crate) struct App {
     recovery: recovery::Catalog,
     tree: TreeState,
     file_ops: file_ops::FileOps,
+    selection: selection::Selection,
     selection_after_refresh: Option<PathBuf>,
     mode: Mode,
     exit: bool,
@@ -86,8 +88,7 @@ enum Mode {
         directory: PathBuf,
     },
     ConfirmDelete {
-        path: PathBuf,
-        is_dir: bool,
+        paths: Vec<PathBuf>,
         confirm: bool,
     },
     Read(Box<reader::Reader>),
@@ -116,6 +117,7 @@ impl App {
         let mut app = Self {
             tree,
             file_ops: file_ops::FileOps::default(),
+            selection: selection::Selection::default(),
             selection_after_refresh: None,
             base_dir,
             navigation: navigation::Navigation::default(),
@@ -164,6 +166,7 @@ impl App {
         terminal.draw(|frame| self.draw(frame))?;
         let mut last_size = self.sizes.display();
         let mut last_progress = None;
+        let mut last_file_progress = None;
         let mut pending_draw = false;
         let mut last_draw = std::time::Instant::now();
         while !self.exit {
@@ -305,6 +308,9 @@ impl App {
             };
             dirty |= progress != last_progress;
             last_progress = progress;
+            let file_progress = self.file_ops.progress();
+            dirty |= file_progress != last_file_progress;
+            last_file_progress = file_progress;
             pending_draw |= dirty;
             if !self.exit
                 && pending_draw
@@ -490,6 +496,11 @@ impl App {
 
     fn handle_navigation_key(&mut self, key_event: KeyEvent) {
         match key_event.code {
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('A') => self.mark_visible(),
+            KeyCode::Char('y') => self.capture_files(crate::files::transfer::KindOfTransfer::Copy),
+            KeyCode::Char('x') => self.capture_files(crate::files::transfer::KindOfTransfer::Move),
+            KeyCode::Char('p') => self.paste_files(),
             KeyCode::Char('R') => self.open_recovery(),
             KeyCode::Char('g') => self.begin_root_prompt(),
             KeyCode::Char('u') => {
@@ -523,6 +534,10 @@ impl App {
             KeyCode::Esc => {
                 if self.file_ops.busy() {
                     self.file_ops.cancel();
+                } else if !self.selection.marked.is_empty() {
+                    self.selection.marked.clear();
+                } else if self.selection.clipboard.is_some() {
+                    self.selection.clipboard = None;
                 } else {
                     self.sizes.cancel_count();
                 }
@@ -687,20 +702,13 @@ impl App {
             self.error = Some("A file operation is already running; Esc cancels it".into());
             return;
         }
-        let Some(entry) = self.selected_entry() else {
-            return;
-        };
-        if entry.origin.is_virtual() {
-            self.error = Some("This entry is already absent from disk".into());
-            return;
-        }
-        if entry.path == self.base_dir {
-            self.error = Some("Cannot delete the tree root".into());
+        let paths = self.operation_targets();
+        if paths.is_empty() {
+            self.error = Some("Select existing entries below the tree root".into());
             return;
         }
         self.mode = Mode::ConfirmDelete {
-            path: entry.path.clone(),
-            is_dir: entry.is_dir,
+            paths,
             confirm: false,
         };
         self.error = None;
@@ -765,10 +773,12 @@ impl App {
     }
 
     fn confirm_deletion(&mut self) {
-        let Mode::ConfirmDelete { path, .. } = &self.mode else {
+        let Mode::ConfirmDelete { paths, .. } = &self.mode else {
             return;
         };
-        self.start_file_operation(file_ops::Operation::Delete { path: path.clone() });
+        self.start_file_operation(file_ops::Operation::Delete {
+            paths: paths.clone(),
+        });
     }
 
     pub(super) fn cancel_reader_jobs(&mut self) {

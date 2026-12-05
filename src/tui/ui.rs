@@ -85,7 +85,7 @@ impl App {
     }
 
     pub(super) fn delete_dialog(&self, screen: Rect) -> Option<(Rect, Vec<Line<'static>>)> {
-        let Mode::ConfirmDelete { path, is_dir, .. } = &self.mode else {
+        let Mode::ConfirmDelete { paths, .. } = &self.mode else {
             return None;
         };
         let content = self.screen_layout(screen)[1];
@@ -94,17 +94,27 @@ impl App {
         if width < 21 {
             return None;
         }
-        let warning = if *is_dir {
-            "The directory and ALL its contents will be deleted. No undo."
-        } else {
-            "This entry will be permanently deleted. No undo."
-        };
+        let warning = "Entries and ALL directory contents will be permanently deleted. No undo.";
         let mut lines = Vec::new();
-        for (text, style) in [
-            (path.display().to_string(), Style::default()),
-            (String::new(), Style::default()),
-            (warning.to_owned(), Style::default().fg(Color::Red)),
-        ] {
+        let mut messages = vec![(
+            format!("{} selected entry/entries", paths.len()),
+            Style::default(),
+        )];
+        messages.extend(
+            paths
+                .iter()
+                .take(3)
+                .map(|path| (path.display().to_string(), Style::default())),
+        );
+        if paths.len() > 3 {
+            messages.push((
+                format!("… and {} more selected entries", paths.len() - 3),
+                Style::default(),
+            ));
+        }
+        messages.push((String::new(), Style::default()));
+        messages.push((warning.to_owned(), Style::default().fg(Color::Red)));
+        for (text, style) in messages {
             let mut line = String::new();
             let mut used = 0;
             for ch in text.chars() {
@@ -138,13 +148,27 @@ impl App {
         let [header_area, content_area, footer_area] = self.screen_layout(frame.area());
         let header = match &self.error {
             Some(error) => Line::from(error.as_str()).red(),
-            None if self.recovery.count() > 0 => Line::from(format!(
-                "loom | {} recovery drafts (R)",
-                self.recovery.count()
-            ))
-            .yellow()
-            .centered(),
-            None => Line::from("loom".cyan().bold()).centered(),
+            None => {
+                let mut status = String::from("loom");
+                if !self.selection.marked.is_empty() {
+                    status.push_str(&format!(" | {} marked", self.selection.marked.len()));
+                }
+                if let Some(clipboard) = &self.selection.clipboard {
+                    status.push_str(&format!(
+                        " | {} {}",
+                        if clipboard.kind == crate::files::transfer::KindOfTransfer::Copy {
+                            "copy"
+                        } else {
+                            "cut"
+                        },
+                        clipboard.paths.len()
+                    ));
+                }
+                if self.recovery.count() > 0 {
+                    status.push_str(&format!(" | {} recovery drafts (R)", self.recovery.count()));
+                }
+                Line::raw(status).cyan().centered()
+            }
         };
         frame.render_widget(header, header_area);
         frame.render_widget(Paragraph::new(hints), footer_area);
@@ -223,7 +247,21 @@ impl App {
             .iter()
             .skip(top)
             .take(height)
-            .map(|entry| ListItem::new(tree_line(entry, width)))
+            .map(|entry| {
+                let mut line = tree_line(entry, width.saturating_sub(2));
+                line.spans.insert(
+                    0,
+                    Span::styled(
+                        if self.selection.marked.contains(&entry.path) {
+                            "● "
+                        } else {
+                            "  "
+                        },
+                        Style::default().fg(Color::Cyan),
+                    ),
+                );
+                ListItem::new(line)
+            })
             .collect();
 
         if let Some(error) = self
@@ -238,8 +276,12 @@ impl App {
         {
             block = block.title_bottom(Line::from(error.as_str()).red());
         } else if self.file_ops.busy() {
+            let (items, bytes) = self.file_ops.progress().unwrap_or_default();
             block = block.title_bottom(
-                Line::from("Working… Esc cancels; partial changes are preserved").right_aligned(),
+                Line::raw(format!(
+                    "Working… {items} completed | {bytes} bytes | Esc cancels"
+                ))
+                .right_aligned(),
             );
         } else if matches!(self.mode, Mode::Navigation)
             && let Some(size) = self.sizes.display()
@@ -377,7 +419,10 @@ impl App {
                 ("Esc", "back"),
                 ("Ctrl+C", "quit"),
             ],
+            Mode::Navigation if self.file_ops.busy() => BUSY_HINTS,
             Mode::Navigation => &[
+                ("Space/A", "mark/all visible"),
+                ("y/x/p", "copy/cut/paste"),
                 ("R", "recover"),
                 ("g", "directory"),
                 ("o", "open root"),
@@ -386,7 +431,7 @@ impl App {
                 ("I", "ignored"),
                 ("i", "edit"),
                 ("r", "full size"),
-                ("Esc", "cancel size"),
+                ("Esc", "clear/cancel"),
                 ("Up/Down", "move"),
                 ("Left/Right", "collapse/expand"),
                 ("f", "file"),

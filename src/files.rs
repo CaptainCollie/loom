@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::parser::Node;
 
 mod rename;
+pub(crate) mod transfer;
 pub(crate) use rename::{rename_entry, rename_no_replace};
 
 pub(crate) fn create_file(base: &Path, directory: &Path, name: &str) -> Result<PathBuf> {

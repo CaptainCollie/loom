@@ -36,6 +36,34 @@ Select a file and press `F2` to rename it.
 
 <img src="assets/demo-rename.gif" alt="Renaming a file in loom" width="900">
 
+### Copy, move, and select entries
+
+In the tree, `Space` toggles a mark and `A` marks all visible existing entries
+below the root. Marks survive collapsing directories and changing filters; the
+header shows their total, including hidden marks. Changing the root clears marks.
+If no marks exist, file operations use the focused entry. A marked directory
+covers marked descendants once.
+
+Press `y` to copy or `x` to cut, navigate to the destination, then `p` to paste.
+A focused file uses its parent as the destination. The file clipboard survives
+root changes, so `g` / `u` / `o` can take you to another tree before pasting.
+`Esc` clears marks, then the clipboard; during an operation it requests cancellation.
+`Backspace` deletes marked entries with a count/path confirmation; rename remains
+an operation on the focused entry.
+
+Existing destinations are never overwritten or merged. Copies are staged beside
+the destination and published only after that entry is complete. Cancellation or
+failure preserves completed entries and reports partial progress; it does not
+roll back the entire batch. An interrupted process can leave `.loom-copy-*`
+staging directories containing unfinished copies.
+
+Copy supports regular files and directories, including hidden/ignored contents,
+with basic permissions; links, reparse points, and special files are rejected.
+Ownership, timestamps, ACLs, and extended attributes are not copied. Move uses a
+safe rename and keeps filesystem metadata; moves across filesystems are refused
+without deleting the source. These path-based operations require stable parent
+directories; they do not isolate against concurrent external directory replacement.
+
 ### Find a file
 
 Press `/` to filter the tree by path. Press Enter to reveal the selected file.

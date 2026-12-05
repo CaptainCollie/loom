@@ -224,6 +224,7 @@ impl App {
                 .and(refresh_result)
         });
         self.base_dir = path;
+        self.selection.marked.clear();
         self.recovery.refresh(self.base_dir.clone());
         self.mode = Mode::Navigation;
         self.navigation.reveal = selection.clone();
