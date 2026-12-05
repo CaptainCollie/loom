@@ -66,6 +66,28 @@ On Unix, saving also requires preserving ownership and access controls. If custo
 extended attributes or ACLs cannot be preserved safely, the save is refused and
 the buffer remains available; use an external editor for such files.
 
+#### Find and replace in the editor
+
+`F3` / `Ctrl+F` opens find; `F4` / `Ctrl+H` opens find and replace.
+`F7` toggles regular expressions and `F8` toggles case sensitivity (literal,
+case-sensitive search is the default). Enter / Shift+Enter selects the next /
+previous match, wrapping around the document. Tab switches between the fields.
+`F5` replaces the selected match. `F6` prepares replacement of all matches;
+review the count and press Enter to apply or Esc to cancel. Replace-all is one
+undo operation. Esc closes the panel before leaving the editor.
+
+Search includes unsaved text, long lines and multiline matches across rope
+chunks. Regex syntax follows Rust regex: `(?m)` enables line anchors and `(?s)`
+allows `.` to cross line breaks; use `\r?\n` to cover both LF and CRLF.
+Regex replacements support `$0`, `$1`, `$name`, `${name}`, `$$`, `\n`, `\t`,
+and `\\`; `\n` inserts the document's preferred line ending. Captured text is
+preserved exactly. Unknown groups or unsupported escapes are errors; in literal
+mode replacement text is inserted literally. Empty replacement deletes matches.
+Work runs in the background; edits or changed queries invalidate old results.
+Cancellation is checked between regex calls, so an in-flight call may finish
+before the latest request starts. Visible-match caching is bounded; navigation
+and replacement still consider all matches.
+
 #### Editor settings
 
 Create `loom/config.json` under your platform's configuration directory

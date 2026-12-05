@@ -1,3 +1,4 @@
+mod search;
 use std::{
     io,
     path::PathBuf,
@@ -61,6 +62,7 @@ pub(super) struct Editing {
     blocked: bool,
     height: usize,
     line: u64,
+    pub(super) search: search::Panel,
     pub(super) highlighting: crate::syntax::edit::Highlighting,
 }
 
@@ -92,6 +94,7 @@ impl Editing {
             blocked: false,
             height: 1,
             highlighting,
+            search: search::Panel::default(),
         };
         editing.load();
         editing
@@ -99,6 +102,7 @@ impl Editing {
 
     fn load(&mut self) {
         self.highlighting.reset();
+        self.search.reset();
         let path = self.path.clone();
         let cancelled = self.cancelled.clone();
         let progress = self.progress.clone();
@@ -113,6 +117,7 @@ impl Editing {
     pub(super) fn request_close(&mut self, quit: bool) {
         self.closing = Some(quit);
         self.highlighting.cancel();
+        self.search.cancel();
         self.cancelled.store(true, Ordering::Relaxed);
         if self.blocked && self.document.as_ref().is_some_and(Document::dirty) {
             self.prompt = Some(Prompt::CloseFailed);
@@ -156,12 +161,17 @@ impl Editing {
         if self.closing.is_some() || self.prompt.is_some() {
             return;
         }
+        if self.search.is_open() {
+            self.search.paste(text);
+            return;
+        }
         if let Some(document) = &mut self.document {
             let normalized = text
                 .replace("\r\n", "\n")
                 .replace('\r', "\n")
                 .replace('\n', document.newline);
             document.insert(&normalized);
+            self.search.document_changed();
             if let Some(line) = document.take_changed_line() {
                 self.highlighting.invalidate(line);
             }
@@ -343,6 +353,24 @@ impl App {
             }
             return;
         }
+        if editing.closing.is_none()
+            && let Some(document) = &mut editing.document
+        {
+            let before = document.revision();
+            if editing
+                .search
+                .handle(key, document, &mut self.editor_clipboard)
+            {
+                if document.revision() != before {
+                    if let Some(line) = document.take_changed_line() {
+                        editing.highlighting.invalidate(line);
+                    }
+                    editing.blocked = false;
+                    editing.message = None;
+                }
+                return;
+            }
+        }
         if key.code == KeyCode::Esc {
             editing.request_close(false);
             return;
@@ -411,6 +439,7 @@ impl App {
             }
         }
         if document.revision() != before {
+            editing.search.document_changed();
             if let Some(line) = document.take_changed_line() {
                 editing.highlighting.invalidate(line);
             }
@@ -532,6 +561,15 @@ impl App {
             if let Some(line) = document.take_changed_line() {
                 editing.highlighting.invalidate(line);
             }
+            let before = document.revision();
+            changed |= editing.search.poll(document);
+            if document.revision() != before {
+                if let Some(line) = document.take_changed_line() {
+                    editing.highlighting.invalidate(line);
+                }
+                editing.blocked = false;
+                editing.message = None;
+            }
             changed |= editing
                 .highlighting
                 .poll(document.text(), document.revision());
@@ -645,8 +683,12 @@ impl App {
         let Mode::Edit(editing) = &mut self.mode else {
             return;
         };
-        let [content, status] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
+        let [content, search_area, status] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(editing.search.height()),
+            Constraint::Length(2),
+        ])
+        .areas(area);
         let block = Block::bordered().title(editing.path.display().to_string());
         let inner = block.inner(content);
         frame.render_widget(block, content);
@@ -701,6 +743,7 @@ impl App {
             let base_style = editing.highlighting.base_style();
             let selection = document.selection();
             let mut lines = Vec::new();
+            let mut search_view = Vec::new();
             for line_index in
                 document.top..(document.top + editing.height).min(document.text().len_lines())
             {
@@ -713,6 +756,7 @@ impl App {
                         .boundary(document.boundary(at, false), true)
                         .min(end);
                 }
+                let visible_start = at;
                 let mut spans = Vec::new();
                 let mut cells = 0;
                 loop {
@@ -723,6 +767,14 @@ impl App {
                         ));
                     }
                     if at >= end || cells >= width {
+                        if at >= end
+                            && cells < width
+                            && let Some(style) = editing
+                                .search
+                                .mark(at..start + document.text().line(line_index).len_chars())
+                        {
+                            spans.push(Span::styled(" ", style));
+                        }
                         break;
                     }
                     let next = document.boundary(at, true).min(end);
@@ -744,6 +796,10 @@ impl App {
                     let syntax_style = editing
                         .highlighting
                         .style_at(line_index, document.text().char_to_byte(at) - line_byte);
+                    let syntax_style = editing
+                        .search
+                        .mark(at..next)
+                        .map_or(syntax_style, |mark| syntax_style.patch(mark));
                     let style = if at < selection.end && next > selection.start {
                         syntax_style.patch(Style::default().bg(Color::Blue).fg(Color::White))
                     } else {
@@ -753,8 +809,15 @@ impl App {
                     cells += occupied;
                     at = next;
                 }
+                let visible_end = if at >= end && cells < width {
+                    start + document.text().line(line_index).len_chars()
+                } else {
+                    at
+                };
+                search_view.push(visible_start..visible_end);
                 lines.push(Line::from(spans));
             }
+            editing.search.observe(search_view);
             frame.render_widget(Paragraph::new(lines).style(base_style), inner);
             let state = if editing.save.is_some() {
                 "Saving"
@@ -792,6 +855,7 @@ impl App {
             });
             frame.render_widget(Paragraph::new(message), inner);
         }
+        editing.search.draw(frame, search_area);
         if let Some(prompt) = editing.prompt {
             let text = match prompt {
                 Prompt::CloseFailed => "Save failed: r retry | d close without saving | Esc cancel",
@@ -802,6 +866,7 @@ impl App {
                 status,
             );
         } else if editing.closing.is_none()
+            && !editing.search.is_open()
             && editing.loading.is_none()
             && let Some(position) = cursor_position
         {
@@ -831,6 +896,8 @@ fn control_character(ch: char) -> char {
         'я' | 'Я' => 'z',
         'н' | 'Н' => 'y',
         'ы' | 'Ы' => 's',
+        'а' | 'А' => 'f',
+        'р' | 'Р' => 'h',
         'к' | 'К' => 'r',
         'й' | 'Й' => 'q',
         _ => ch,

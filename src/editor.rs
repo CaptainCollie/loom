@@ -1,4 +1,5 @@
 pub(crate) mod config;
+pub(crate) mod search;
 pub(crate) mod storage;
 
 use std::ops::Range;
@@ -136,6 +137,27 @@ impl Document {
         self.note_change(line);
     }
 
+    /// Apply a prepared operation atomically, retaining one history entry.
+    pub fn replace_text(&mut self, expected: u64, text: Rope, first: usize) -> bool {
+        if self.revision() != expected {
+            return false;
+        }
+        let line = self.text().char_to_line(first.min(self.text().len_chars()));
+        self.undo.push(HistoryEntry {
+            state: self.state.clone(),
+            line,
+        });
+        self.redo.clear();
+        self.state.text = text;
+        self.move_to(first, false);
+        self.state.anchor = None;
+        self.state.revision = self.next_revision;
+        self.next_revision += 1;
+        self.preferred_column = None;
+        self.note_change(line);
+        true
+    }
+
     pub fn erase(&mut self, backward: bool) {
         if self.selection().is_empty() {
             let other = self.boundary(self.cursor(), !backward);
@@ -166,7 +188,10 @@ impl Document {
         } else {
             self.state.anchor = None;
         }
-        self.state.cursor = target.min(self.text().len_chars());
+        let target = target.min(self.text().len_chars());
+        let previous = self.boundary(target, false);
+        let next = self.boundary(previous, true);
+        self.state.cursor = if next > target { previous } else { target };
     }
 
     pub fn horizontal(&mut self, right: bool, extend: bool) {

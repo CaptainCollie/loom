@@ -309,7 +309,19 @@ impl App {
 
     fn key_hints(&self, width: u16) -> Vec<Line<'static>> {
         let actions: &[(&str, &str)] = match &self.mode {
+            Mode::Edit(editing) if editing.search.is_open() => &[
+                ("F3/Ctrl+F", "find"),
+                ("F4/Ctrl+H", "replace"),
+                ("F5", "replace one"),
+                ("F6", "replace all"),
+                ("F7", "regex"),
+                ("F8", "case"),
+                ("Tab", "field"),
+                ("Esc", "back"),
+            ],
             Mode::Edit(_) => &[
+                ("F3/Ctrl+F", "find"),
+                ("F4/Ctrl+H", "replace"),
                 ("Ctrl+S", "save"),
                 ("Esc", "save/back"),
                 ("Ctrl+Z/Y", "undo/redo"),

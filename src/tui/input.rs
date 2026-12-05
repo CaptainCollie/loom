@@ -43,6 +43,11 @@ impl TextInput {
         self.cursor += 1;
     }
 
+    pub(super) fn insert_text(&mut self, value: &str) {
+        self.text.insert_str(self.byte_index(), value);
+        self.cursor += value.chars().count();
+    }
+
     pub(super) fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -55,6 +60,20 @@ impl TextInput {
 
     pub(super) fn move_left(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub(super) fn delete(&mut self) {
+        let at = self.byte_index();
+        if at < self.text.len() {
+            self.text.remove(at);
+        }
+    }
+
+    pub(super) fn home(&mut self) {
+        self.cursor = 0;
+    }
+    pub(super) fn end(&mut self) {
+        self.cursor = self.text.chars().count();
     }
 
     pub(super) fn move_right(&mut self) {
